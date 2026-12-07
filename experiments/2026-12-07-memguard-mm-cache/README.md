@@ -102,6 +102,16 @@ above.
 
 ## Conclusion and watch items
 
+Coordinated restart 2026-12-07 04:05-04:11Z under the head's hold file: the four
+stopped containers kept as `spark-ds41f-pre-1796616xxx` backups, all ranks
+launched, API and JIT ready at +113.5 s, steady guards on all four nodes at
+2 GiB with the 5 GiB warn line, and a real completion through the engine after
+it. `bin/spark doctor --live` reports only the host advisories that predate
+this change (64 KiB kernel install recommendation on two nodes, idle desktop
+services, nvidia-drm modeset, and `secure_boot` differing on `spark-630a`).
+The observer restarted with its rotation fix, which rotated the 10.7 GB
+capture log at startup.
+
 - The cache must show its effect in the next decode-heavy traffic: the
   `low headroom on spark-ds41f during steady` warn lines should be rare, and no
   memguard kill.
