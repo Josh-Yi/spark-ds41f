@@ -30,7 +30,7 @@
   },
   "container": {
     "name": "spark-ds41f",
-    "image": "spark-ds41f:1209",
+    "image": "spark-ds41f:1209-site1",
     "expected_labels": {
       "local.spark-ds41f.vllm.tree": "8440162542860fbc756e51821c36ac2505eae4ed",
       "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
