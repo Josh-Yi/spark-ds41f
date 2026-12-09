@@ -427,8 +427,12 @@ the encoder's working memory per step does not grow with the count. The request 
 image becomes prompt tokens that hold blocks of the fixed KV pool (`kv_cache_memory_bytes`)
 for the life of the request, beside every other stream's context, and lengthen its
 prefill; and the head's API server decodes and preprocesses every image in host memory,
-which on GB10 is the unified memory dgx1's steady guard watches. No count above four is
-qualified here.
+which on GB10 is the unified memory dgx1's steady guard watches. Since 2026-12-07 the site
+serves `--mm-processor-cache-gb 2` (a per-process budget; the API and engine processes keep
+their own copies), so a client that resends its history pays each image's decode and
+preprocessing once: those repeated decodes were the host-memory bursts that tripped the
+steady guard twice ([record](../experiments/2026-12-07-memguard-mm-cache/README.md)). No
+count above four is qualified here.
 
 **Pixels per image: at most 16,777,216** (`VLLM_MAX_IMAGE_PIXELS` in the recipe, since
 2026-10-25). vLLM decodes every image at its source size before DS4.1 resizes it to about

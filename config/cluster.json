@@ -65,7 +65,8 @@
   },
   "host": {
     "home": "$HOME",
-    "memguard_gib": 3,
+    "memguard_gib": 2,
+    "memguard_warn_gib": 5,
     "memguard_interval_seconds": 2,
     "startup_memguard_gib": 5,
     "startup_memguard_interval_seconds": 0.25,
@@ -200,7 +201,7 @@
     "--limit-mm-per-prompt",
     "{\"image\":256}",
     "--mm-processor-cache-gb",
-    "0",
+    "2",
     "--prefill-yield",
     "short",
     "--prefill-yield-limit-s",

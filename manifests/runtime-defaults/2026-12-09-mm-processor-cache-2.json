@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "baseline": "2026-12-09-spark-ds41f-1209",
+  "date": "2026-12-09",
+  "reason": "Carried forward across the spark-ds41f-1209 promotion from the site's 2026-12-07 change (2026-12-07-mm-processor-cache-2.json): the API server re-decoded every resent image on every request at --mm-processor-cache-gb 0, and those decode bursts twice dropped MemAvailable through the steady guard within one 2 s sample (evidence in /var/log/spark-memguard/ on the head). The site serves the multimodal processor cache at 2 GiB per process so resent images are processed once; the flag is a per-process budget duplicated for the API and engine-core processes (up to 4 GiB total), in this workload the size of the repeating image set.",
+  "serve_changes": {
+    "--mm-processor-cache-gb": {
+      "before": "0",
+      "after": "2"
+    }
+  },
+  "qualification": "Site change carried on the deployment fork's branch; not serving-qualified. As the 2026-12-07 record: cached processor output replaces repeated decode and preprocessing of the same bytes; no model weight, kernel, KV sizing or sampling path changes. Frozen release recipes, baseline manifests and benchmark suites keep --mm-processor-cache-gb 0 as qualified. Watch items: a single processed item larger than the budget is served uncached (vLLM warns), and processor-cache drift between the API and engine processes answers with a retryable error until the client resends the data."
+}
