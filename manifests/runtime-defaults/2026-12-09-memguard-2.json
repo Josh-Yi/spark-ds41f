@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "baseline": "2026-12-09-spark-ds41f-1209",
+  "date": "2026-12-09",
+  "reason": "Carried forward across the spark-ds41f-1209 promotion from the site's 2026-12-07 change (2026-12-07-memguard-2.json): two memguard kills in ten days ended the service when a memory burst crossed the 3 GiB steady line (MemAvailable fell 1.27 and 1.72 GiB within one 2 s sample). The steady guard stays 2 GiB so a burst of the size that killed the service twice cannot kill it again, with a 5 GiB warn line logging before any kill. The startup guard is unchanged at 5 GiB.",
+  "host_fields": {
+    "host.memguard_gib": {
+      "before": 3,
+      "after": 2
+    },
+    "host.memguard_warn_gib": {
+      "before": 0,
+      "after": 5
+    }
+  },
+  "qualification": "Site change carried on the deployment fork's branch; not serving-qualified. As the 2026-12-07 record: guard thresholds only, the container memory cap, image, serve_args and every engine sizing are unchanged, and the kill still protects SSH and the host on the first sample below the line. The line sits 1 GiB lower than the release's, accepting a thinner host margin at the moment of a kill in exchange for service continuity. Frozen release recipes, baseline manifests and benchmark suites keep the qualified 5 GiB startup / 3 GiB steady guards."
+}

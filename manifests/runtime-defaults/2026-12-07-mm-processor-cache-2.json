@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "baseline": "2026-11-26-spark-ds41f-1126",
+  "date": "2026-12-07",
+  "reason": "The site served --mm-processor-cache-gb 0 so vLLM's host-side processor cache could not come out of the guard margin. The 2026-12-07 memguard kill (evidence /var/log/spark-memguard/spark-ds41f-20261207T025518Z on the head) showed what that cost: a chat-history client resends hundreds of images every 10-20 s, the API server re-decodes and re-preprocesses every one of them on every request, and a decode burst dropped MemAvailable 1.72 GiB within one 2 s sample, through the steady guard line. The cache is now 2 GiB per process. The flag is a per-process budget duplicated for the API and engine-core processes (up to 4 GiB total); in this workload it holds the repeating image set, about 1-2 GiB total, and skips the repeat decodes.",
+  "serve_changes": {
+    "--mm-processor-cache-gb": {
+      "before": "0",
+      "after": "2"
+    }
+  },
+  "qualification": "Input-processing cache only: cached processor output replaces repeated decode and preprocessing of the same bytes. No model weight, kernel, KV sizing, serving argument or sampling path changes. Frozen release recipes, baseline manifests and benchmark suites keep --mm-processor-cache-gb 0 as qualified. Watch items: a single processed item larger than the budget is served uncached (vLLM warns), and processor-cache drift between the API and engine processes answers with a retryable error until the client resends the data."
+}
