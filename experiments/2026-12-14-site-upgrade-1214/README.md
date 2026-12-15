@@ -1,6 +1,6 @@
-# 2026-12-14: Site upgrade from spark-ds41f:1209-site1 to spark-ds41f:1214-site1
+# 2026-12-15: Site upgrade from spark-ds41f:1126-site1 to spark-ds41f:1214-site1
 
-Promotion of the site profile from the 1209-era recipe to the released
+Promotion of the site profile to the released
 `spark-ds41f-1214` (`releases/spark-ds41f-1214`, tag `spark-ds41f-1214` =
 `585cf27c`, published 2026-12-14 16:02 UTC). This is a release promotion, not a
 single-variable tuning experiment: it is the release's rapid checkpoint
@@ -13,6 +13,14 @@ PyTorch `2.16`, FlashInfer `0.7.6.post1`), TileLang `v0.1.16`, NCCL `v2.32.3-1`
 and `sparknet v0.6.0`, so the comparison below is version-to-version and each
 claim is reported against the release's recorded reference runs. The site's 1209
 promotion is in `experiments/2026-12-09-site-upgrade-1209/`.
+
+The plan was recorded 2026-12-14 (this directory's date); the window ran
+2026-12-15. **The service at the window was still `spark-ds41f:1126-site1`**: the
+1209 promotion's window never ran here (its record's Runs table is empty and no
+`spark-ds41f:1209-site1` image was ever built on the head), so this window
+passes over the 1209 image and takes the 1126-era service directly to
+`1214-site1`. The recipe and baseline comparisons below are still the 1214
+release's own.
 
 ## Base and variables
 
@@ -104,7 +112,7 @@ bin/spark build image --apply        # -> spark-ds41f:1214-site1
 bin/spark build check
 bin/spark build distribute --apply
 bin/spark cluster sync --apply --cluster-config config/cluster.json   # read live:/shape: first
-bin/spark --cluster-config config/cluster.json cluster start --apply
+bin/spark --cluster-config config/cluster.json cluster start --replace --apply   # --replace: stopped containers are left by the stop
 bin/spark doctor --live
 ```
 
@@ -116,7 +124,9 @@ which is part of this promotion and not a cold-JIT measurement.
 
 | # | when (UTC) | what | ready | notes |
 | - | ---------- | ---- | ----- | ----- |
-|   |            |      |       | to be filled in the window |
+| 1 | 12-15 01:36-02:13 | window: stop 1126-site1, build, distribute, sync `ff03c8b0`, start 1214-site1 | first boot ~12 min | image `spark-ds41f:1214-site1` = `sha256:5dde01bd...` on all four nodes (digests compared); build 550 s, lowest MemAvailable 108.1 GiB; GPU, TileLang and sparknet import smokes passed. First boot repacked the disk-Engram cache for the new checkpoint digest (`engram-layer{1,14}-tp4-rank0-<digest>.packed`, 10.0 s and 22.3 s, `reused=False`; the stale `1017` packed files were pruned) and then ran a full CUDA-graph and DSpark capture; the API answered from 02:12:39 |
+| 2 | 12-15 02:17 | `bin/spark doctor --live` | - | the sole ERROR is the pre-existing `secure_boot` inconsistency (spark-630a in Setup Mode; firmware level, not this upgrade, recorded in the 1126 run). The `fan-control` recommend WARN is deliberately not followed: the site's cooling is solved physically and the fan-curve daemon is not installed (owner, 2026-12-15) |
+| 3 | 12-15 after 02:13 | owner-verified completions on `deepseek-v4.1-flash` | - | stock name only; `deepseek-v4.1-flash-weightless` is not served until a `1214` GLP vector is published and qualified |
 
 ## Operational findings
 
@@ -129,6 +139,12 @@ Carried from `experiments/2026-11-27-site-upgrade-1126/`, still in force:
   commit before sync, or re-attach after (`git checkout -B site-1214`).
 - `scripts/lab.py window open` refuses deployment windows (its publish guard
   wants `origin/main`); the hold file is written by hand.
+- `cluster start` refuses a stopped container left by `cluster stop`; the
+  upgrade path is `cluster start --replace --apply`, which the release recipe
+  also uses. It is not a shape change.
+- The fan-curve daemon is not installed on this site (cooling solved
+  physically); `doctor --live`'s `fan-control` recommend WARN is expected and
+  ignored.
 - The fan-curve daemon must not be left running: the bench starts it around its
   measurements, and this promotion runs no bench.
 
@@ -171,4 +187,14 @@ defaults; that belongs in a pull request to the owner rather than carried here.
 
 ## Conclusion
 
-To be completed after the window.
+The window completed: `spark-ds41f:1214-site1` (`sha256:5dde01bd...`) serves
+`DeepSeek-V4.1-Flash-1214` (`8108c1f4`) on all four nodes at the deployment
+commit `ff03c8b0`, with one identical OCI digest on every rank and the Engram
+cache repacked under the new checkpoint digests. The owner verified
+completions on the stock name. The weightless name is absent by design until a
+`1214` GLP vector is qualified (PR `#1415`). `doctor --live`'s only ERROR is
+the pre-existing spark-630a `secure_boot` firmware state. The benches under
+"To measure" remain open; this promotion ran none, and the shapes keep their
+recorded `spark-ds41f-1209` references until the release's dedicated `1214`
+qualification round. This record commit lands on `site-1214` after the window;
+the nodes stay pinned at `ff03c8b0` until the next `cluster sync`.
