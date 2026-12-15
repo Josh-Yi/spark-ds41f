@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "baseline": "2026-12-14-spark-ds41f-1214",
+  "date": "2026-12-14",
+  "reason": "Carried forward across the spark-ds41f-1214 promotion from the site's 2026-12-07 change (2026-12-07-mm-processor-cache-2.json) and its 1209 record (2026-12-09-mm-processor-cache-2.json): resent conversation-history images are processed once and cached, instead of re-encoding on every arrival. The 1214 checkpoint's vision tower and image-token budget are unchanged from 1017 (its config.json is identical), so the same 2 GiB cache serves the site's multi-image compaction traffic.",
+  "serve_options": {
+    "--mm-processor-cache-gb": {
+      "before": "0",
+      "after": "2"
+    }
+  },
+  "qualification": "Site change carried on the deployment fork's branch; not serving-qualified. As the 2026-12-09 record: the cache is host memory inside the container's unchanged 112 GiB cap, sized so the steady memguard line still guards the host, and cold requests are unaffected after the first encode. To be measured in experiments/2026-12-14-site-upgrade-1214."
+}
