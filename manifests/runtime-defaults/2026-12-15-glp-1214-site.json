@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "baseline": "2026-12-14-spark-ds41f-1214",
+  "date": "2026-12-15",
+  "reason": "Restore the weightless name on the 1214 checkpoint ahead of the upstream merge. Upstream PR #1415 ('Pin the msuiche GLP vector for the 1214 weights', open at the time of writing) pins msuiche's published GLP spec-3 vector for the 1214 weights; the site adopts that pin as-is (block, alpha 1.0 and generation defaults included) rather than waiting, and will replace it with the merged upstream pin as soon as it lands, keeping only whichever differences the merge settles. The vector derives from base revision 1589ebaa, a README-only commit on top of the exact weights commit this profile serves (8108c1f4), so it matches the served checkpoint.",
+  "serve_options": {
+    "glp": {
+      "before": null,
+      "after": {
+        "served_model_name": "deepseek-v4.1-flash-weightless",
+        "alpha": 1.0,
+        "repo": "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40",
+        "revision": "551591433fca0920816fa1b7508518a468fa4f03",
+        "file": "glp.dsv41-flash-1214-GLP-40-L1-39.gguf",
+        "sha256": "b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113",
+        "generation_defaults": {
+          "temperature": 0.3,
+          "top_p": 0.95
+        }
+      }
+    }
+  },
+  "qualification": "Site change carried on the deployment fork's branch ahead of the upstream merge; not serving-qualified here. The vector is a third-party published artifact (MIT, public repository), pinned by sha256 and downloaded verified. It supersedes nothing on the stock name: deepseek-v4.1-flash keeps its generation defaults and its outputs are untouched; the weightless name is per-request steering, exactly as on 1017. The site's 1017-era preference (GLP-39 at alpha 0.75 with no generation defaults) was a choice between that release's two published vectors; on 1214 there is one published vector and PR #1415's pin is adopted byte for byte, so adopting the merged upstream pin later is a no-op unless the merge changes it. To be measured in experiments/2026-12-14-site-upgrade-1214."
+}
