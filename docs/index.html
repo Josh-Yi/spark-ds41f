@@ -10,7 +10,7 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://switchle.ss/">
   <meta property="og:site_name" content="switchless">
-  <meta property="og:image" content="https://switchle.ss/og.png?v=d7c8aa8548">
+  <meta property="og:image" content="https://switchle.ss/og.png?v=599bf93838">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="2400">
   <meta property="og:image:height" content="1260">
@@ -18,7 +18,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="switchless* · DeepSeek V4.1 Flash on DGX Spark">
   <meta name="twitter:description" content="Native weights, a million tokens of context, correctness first, then speed. No switch required.*">
-  <meta name="twitter:image" content="https://switchle.ss/og.png?v=d7c8aa8548">
+  <meta name="twitter:image" content="https://switchle.ss/og.png?v=599bf93838">
   <meta name="theme-color" content="#0f0d0b">
   <link rel="icon" type="image/png" href="logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13568,7 +13568,7 @@ bin/spark --cluster-config config/cluster.json \
     "uvm_leaf_packing": "Y"
   },
   "image_id": "sha256:14dee1a10d90919aa2122eb40a3e0071f9f5f25a4a13031f9ea5b11fdf43ee67",
-  "image_tag": "spark-ds41f:1221",
+  "image_tag": "spark-ds41f:1221-site1",
   "kernel_backend": "tilelang",
   "model_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
   "model_revision": "8108c1f4",
@@ -13649,7 +13649,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 11.24,
         "head_min_available_gib": 11.24,
         "headroom_above_startup_guard_gib": 6.24,
-        "headroom_above_steady_guard_gib": 8.24,
+        "headroom_above_steady_guard_gib": 9.24,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "dgx1": {
@@ -13681,7 +13681,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1221",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-ring4"
     },
     {
@@ -13718,7 +13718,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 9.72,
         "head_min_available_gib": 9.72,
         "headroom_above_startup_guard_gib": 4.72,
-        "headroom_above_steady_guard_gib": 6.72,
+        "headroom_above_steady_guard_gib": 7.72,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -13750,7 +13750,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -13787,7 +13787,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 11.34,
         "head_min_available_gib": 11.34,
         "headroom_above_startup_guard_gib": 6.34,
-        "headroom_above_steady_guard_gib": 8.34,
+        "headroom_above_steady_guard_gib": 9.34,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -13823,7 +13823,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -13860,7 +13860,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 4.45,
         "head_min_available_gib": 4.45,
         "headroom_above_startup_guard_gib": -0.55,
-        "headroom_above_steady_guard_gib": 1.45,
+        "headroom_above_steady_guard_gib": 2.45,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -13900,7 +13900,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -13937,7 +13937,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 8.44,
         "head_min_available_gib": 8.46,
         "headroom_above_startup_guard_gib": 3.44,
-        "headroom_above_steady_guard_gib": 5.44,
+        "headroom_above_steady_guard_gib": 6.44,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -13981,7 +13981,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -14018,7 +14018,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 9.23,
         "head_min_available_gib": 9.23,
         "headroom_above_startup_guard_gib": 4.23,
-        "headroom_above_steady_guard_gib": 6.23,
+        "headroom_above_steady_guard_gib": 7.23,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -14066,7 +14066,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -14103,7 +14103,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 6.64,
         "head_min_available_gib": 6.64,
         "headroom_above_startup_guard_gib": 1.64,
-        "headroom_above_steady_guard_gib": 3.64,
+        "headroom_above_steady_guard_gib": 4.64,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "dgx1": {
@@ -14131,7 +14131,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 512,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-direct"
     },
     {
@@ -14168,7 +14168,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 5.13,
         "head_min_available_gib": 5.13,
         "headroom_above_startup_guard_gib": 0.13,
-        "headroom_above_steady_guard_gib": 2.13,
+        "headroom_above_steady_guard_gib": 3.13,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -14196,7 +14196,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 512,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -14233,7 +14233,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 8.35,
         "head_min_available_gib": 8.35,
         "headroom_above_startup_guard_gib": 3.35,
-        "headroom_above_steady_guard_gib": 5.35,
+        "headroom_above_steady_guard_gib": 6.35,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "dgx1": {
@@ -14261,7 +14261,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 512,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-direct"
     },
     {
@@ -14477,7 +14477,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 9.56,
         "head_min_available_gib": 10.39,
         "headroom_above_startup_guard_gib": 4.56,
-        "headroom_above_steady_guard_gib": 6.56,
+        "headroom_above_steady_guard_gib": 7.56,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "dgx1": {
@@ -14509,7 +14509,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-pp2-ring4"
     },
     {
@@ -14546,7 +14546,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 8.03,
         "head_min_available_gib": 9.1,
         "headroom_above_startup_guard_gib": 3.03,
-        "headroom_above_steady_guard_gib": 5.03,
+        "headroom_above_steady_guard_gib": 6.03,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -14578,7 +14578,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -14615,7 +14615,7 @@ bin/spark --cluster-config config/cluster.json \
         "cluster_min_available_gib": 29.21,
         "head_min_available_gib": 29.22,
         "headroom_above_startup_guard_gib": 24.21,
-        "headroom_above_steady_guard_gib": 26.21,
+        "headroom_above_steady_guard_gib": 27.21,
         "max_swap_growth_gib": 0.0,
         "per_node": {
           "spark-0009": {
@@ -14655,7 +14655,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": "spark-ds41f-1209",
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     },
     {
@@ -14698,7 +14698,7 @@ bin/spark --cluster-config config/cluster.json \
       "prefix_cache_retention_interval": 8192,
       "qualified_release": null,
       "startup_memguard_gib": 5.0,
-      "steady_memguard_gib": 3.0,
+      "steady_memguard_gib": 2.0,
       "transport": "oneshot-switched"
     }
   ],
