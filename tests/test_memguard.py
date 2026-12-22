@@ -395,6 +395,7 @@ fi
 
         def findings(warn_gib):
             cluster = spark.read_cluster("config/cluster.json", "tp3-triangle")
+            cluster["host"]["memguard_gib"] = 3  # pinned: the check is about the warn line, not the promoted value
             if warn_gib is not None:
                 cluster["host"]["memguard_warn_gib"] = warn_gib
             with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
