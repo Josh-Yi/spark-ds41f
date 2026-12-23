@@ -65,8 +65,28 @@ repeated here (owner, 2026-10-29: a released build's numbers never change).
 
 | Run | Time (site) | What changed | Result / receipt | Memory |
 | --- | --- | --- | --- | --- |
-| 1 | | | | |
+| 1 | 12-22 08:30-08:35 | prep (no service impact): `site-1221` branch (12 commits) pushed; `build prepare` + `build check` (vLLM `1d2eabf5` 44 patches / TileLang `a68050d3` 21 patches / SparkNet `30c876bb` v0.9.4+5, trees match the lock); TinyERC2 LoRA downloaded via hf-mirror and placed on all four nodes (sha256 `7ba2fd56...` matches the pin); `doctor --download` verified model + GLP + LoRA on all four | suite: 1121 passed; the same 4 site divergences as `site-1214`, plus 3 `test_lab` failures proven environmental (the site's git-ignored `config/site.json` / `config/nodes-ring4.local.json` fail them on a pristine base too) | build prepped niced; service untouched |
+| 2 | 12-23 08:30-08:52 | window: stop 1214-site1 → `build image --apply` (image `spark-ds41f:1221-site1`, id `sha256:345e34ca05e9...`, GPU/TileLang/sparknet smokes passed) → `build distribute` (identical ids on all four nodes) → `cluster sync --apply` (deployment commit `2e8f813b6`) → `cluster start --replace --apply` | ready at +1066.5 s (engram caches repacked under the new digests); all four served names answer (`deepseek-v4.1-flash`, `-weightless`, `-lite`, `-ultra`); `doctor --live` has only the known `spark-630a` secure_boot firmware ERROR and the advisory WARNs | steady memguard 2 GiB / warn 5 GiB active on all nodes |
+
+Notes:
+
+- An earlier stop attempt at 08:12 was interrupted before it applied; the
+  cluster was verified still running (`Up 5 days` on all four) and the window
+  restarted from `cluster stop`.
+- The promoted GLP dose is alpha 0.75 (was the carried pin's alpha 1.0);
+  spec-3 generation defaults `0.3/0.95` unchanged.
+- `ultra` serves the promoted TinyERC2 preset. Open PR `#1480` (TinyERC3
+  preset) and `#1476` (inactive-GLP stall fixes) were reviewed and left to
+  their upstream round; adopt them with a later release.
+- The GitHub release object for `spark-ds41f-1221` was still unpublished at
+  the window (tag and `releases/` tree are in main). The deployment follows
+  the promoted tree and lock.
 
 ## Conclusion
 
-To be filled after the window.
+The site runs the `spark-ds41f-1221` recipe (`site-1221`, deployment commit
+`2e8f813b6`, image `spark-ds41f:1221-site1` @ `sha256:345e34ca05e9...`) on the
+tp4-ring shape with all four promoted co-served endpoints verified. The
+1214 site's deltas (256 images/request, mm-processor-cache 2, memguard 2/5,
+the site image tag and deployment pointer) carry unchanged; the carried GLP
+pin record stands as history and the promoted alpha 0.75 pin is now served.
