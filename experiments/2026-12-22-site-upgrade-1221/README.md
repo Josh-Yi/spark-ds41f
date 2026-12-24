@@ -73,6 +73,7 @@ Notes:
 - An earlier stop attempt at 08:12 was interrupted before it applied; the
   cluster was verified still running (`Up 5 days` on all four) and the window
   restarted from `cluster stop`.
+
 - The promoted GLP dose is alpha 0.75 (was the carried pin's alpha 1.0);
   spec-3 generation defaults `0.3/0.95` unchanged.
 - `ultra` serves the promoted TinyERC2 preset. Open PR `#1480` (TinyERC3
@@ -81,6 +82,30 @@ Notes:
 - The GitHub release object for `spark-ds41f-1221` was still unpublished at
   the window (tag and `releases/` tree are in main). The deployment follows
   the promoted tree and lock.
+
+## Outage and recovery, 2026-12-24
+
+At 22:31:42 local the head container received a graceful SIGTERM from an
+unidentified local actor and shut down cleanly (exit 0); ranks 1-3 lost the
+rank-0 XPUB peer, ran their 30 s orphan-worker grace, and exited at 22:32:12
+to release UMA memory and RoCE QPs (exit 1). Ruled out by evidence: OOM
+(`oom=false`, MemAvailable steady at 11.4 GiB), the repo memguard (it logged
+`unexpected exit of spark-ds41f during steady serving`), `bin/spark cluster
+stop` (that stops the memguard first and all four together), and an engine
+crash (clean signal shutdown; `/v1/models` and `/metrics` returned 200 up to
+the stop). Docker CLI actions are not journalled, so the initiator is not
+recorded; no SSH session was open at the time.
+
+Recovery (22:50-22:53): `cluster sync --apply` to `aac00b2ab` (the preflight
+correctly refused the mixed head/node commits) then `cluster start --replace
+--apply`; ready in +81.8 s warm. All four served names and all four LiteLLM
+entries verified again. The window's hold was released after verification.
+
+Separately, the host's systemd-managed `litellm.service` was found
+crash-looping (restart counter ~6,968: it could not bind port 4001 against a
+manually started proxy left over from the LiteLLM adaptation). The manual
+process was removed and the unit now owns the port, stable with the four
+entries registered.
 
 ## Conclusion
 
