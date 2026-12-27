@@ -110,7 +110,30 @@ lite and ultra completions for co-serving isolation.
 
 ## Runs
 
-(recorded below as they run; every run is kept, including unfavourable ones)
+Two boots, `tp4-ring`, commit `38ea292c1`, image `spark-ds41f:1221-site1` (API
+ready in 80.5 s and 80.2 s; the JIT cache is warm). Every run kept in
+`runs/`:
+
+| Run | Boot 1 (2026-12-27) | Boot 2 (repeat) |
+| --- | --- | --- |
+| Leakage probe (thinking on and off, stock and weightless) | `0/4` replies with CJK | `0/4`, byte-lengths identical to boot 1 |
+| `tool_gate.py`, T = 0.0 / 0.3 / 1.0, both names | `6/6` PASS, strict `20/20` each, `0` derailments | `6/6` PASS, strict `20/20` each, `0` derailments |
+| Co-serving smoke (`lite`, `ultra`) | both answer | both answer |
+
+Notes:
+
+- The steered name shows none of the withdrawn vector's defect (Chinese
+  refusal text with thinking on) on either boot; the stock name is clean too.
+- Before this window the engine had died at 21:23 (+0800) with
+  `EngineDeadError` in the API server and the `--headless` workers exiting
+  through the 30 s orphan-worker path. That crash predates the pin change and
+  is not attributed here; the restart recovered it.
+- `doctor --live` after each boot: the steering checks pass. Two host findings
+  pre-exist this change and are not caused by it: `spark-630a` reports
+  `SecureBoot disabled / Platform is in Setup Mode` while the other three are
+  enabled (a node difference `doctor --live` counts as an error), and the
+  memory-saver DKMS `0.4.2` (upstream's `config/kernel-trial.json` move) is
+  not installed on any node (`0.4.1` is).
 
 ## Memory observations
 
@@ -120,4 +143,10 @@ pruned on the first boot rather than reused.
 
 ## Conclusion
 
-(pending the two boots)
+Promoted: `deepseek-v4.1-flash-weightless` now serves `glp.dsv41-flash-1214-GLP-40-L1-30.gguf`
+@ `0b86f83a62ec`, `alpha 1.25`, on both measured boots, with the site gates
+passing and the withdrawn vector's thinking-mode leakage absent. The
+generation defaults, the other three served names, and the engine image are
+unchanged. The change follows upstream's recorded sweep
+(`experiments/2026-12-23-glp-l1-30`) rather than a new local dose study; a
+dose sweep on this site remains open if wanted.
