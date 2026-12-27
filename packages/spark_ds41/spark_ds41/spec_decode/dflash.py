@@ -46,6 +46,11 @@ class DraftBlockTableLayout(NamedTuple):
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
     uses_target_attn_metadata = False
+    # Corrects a step's draft confidences in place, given them and the requests' slots
+    # (AdaptiveVerificationManager.correct_confidences). None: nothing reads them.
+    confidence_correction = None
+    # The step ran no model pass: its rows' context K/V came with the cached pages.
+    context_rows_restored = False
 
     @property
     def max_model_len(self) -> int:
@@ -213,11 +218,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             and active_query_per_req in decode_max
             and num_reqs <= decode_max[active_query_per_req]
         )
-
-    def _record_proposed_draft_depth(
-        self, input_batch: InputBatch, active_spec: int
-    ) -> None:
-        del input_batch, active_spec
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
@@ -727,6 +727,9 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> torch.Tensor:
         if dp_sync is None:
             dp_sync = dp_sync_state
+        if getattr(self, "context_rows_restored", False) and not dummy_run:
+            self.context_rows_restored = False
+            context_kv_is_restored = True
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         active_spec = self._resolve_propose_spec_steps(
@@ -1086,7 +1089,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         if not dummy_run:
-            self._record_proposed_draft_depth(input_batch, active_spec)
+            correction = getattr(self, "confidence_correction", None)
+            if correction is not None:
+                correction(
+                    self.draft_token_confidence_probs[:num_reqs],
+                    input_batch.idx_mapping_np,
+                )
         if dspark_pool is not None:
             dspark_pool.pump_dspark_window(drain_deferred=False)
         return self.draft_tokens[:num_reqs]

@@ -48,7 +48,13 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.request import Request, RequestStatus
-from spark_ds41.sampling.sink import SinkConfig, SinkEvent, SinkOutcome, SinkRow
+from spark_ds41.sampling.sink import (
+    SINK_CONFIGS,
+    SinkConfig,
+    SinkEvent,
+    SinkOutcome,
+    SinkRow,
+)
 
 from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
 
@@ -62,12 +68,11 @@ SUNK = frozenset({CAN, 9})
 
 @pytest.fixture(autouse=True)
 def sink_rejection_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The test model has no entry in SINK_CHANNELS: name its column and
-    # threshold, and switch rejection on.
-    monkeypatch.setenv("VLLM_SINK_DETECTOR_COLUMN", "2455")
-    monkeypatch.setenv("VLLM_SINK_DETECTOR_THRESHOLD", "85000")
-    monkeypatch.setenv("VLLM_SINK_REJECTION", "1")
-    monkeypatch.setenv("VLLM_SINK_REJECTION_MAX_RETRIES", "3")
+    # The test model has no entry in SINK_CONFIGS.
+    config = SinkConfig(column=2455, threshold=85000.0)
+    monkeypatch.setattr(
+        SinkConfig, "for_model", classmethod(lambda cls, vllm_config: config)
+    )
 
 
 def logprob_of(rank: int) -> float:
@@ -920,6 +925,219 @@ def test_corrupt_prefill_drops_only_its_prompt_scores(async_scheduling, kind):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("fault_on_decode", [False, True])
+def test_corrupt_request_evicts_cached_prompt_blocks_and_nvme_slabs(
+    async_scheduling: bool,
+    fault_on_decode: bool,
+    tmp_path: Path,
+):
+    """A numerical fault must drop the request's cached prompt blocks from the
+    GPU prefix cache and from the NVMe conversation store (including saved slot
+    records across restarts) without disturbing unrelated cached prefixes."""
+    from types import SimpleNamespace
+
+    from spark_ds41.kv_offload.manager import SparkNVMeOffloadingManager
+    from spark_ds41.kv_offload.saved_slots import FILE_NAME, SavedSlots, identity_digest
+    from vllm.v1.kv_offload.base import (
+        CompletedTransfer,
+        LookupResult,
+        ReqContext,
+        StepEndContext,
+        StoreTrigger,
+        make_offload_key,
+    )
+
+    scheduler = _scheduler(async_scheduling, 2)
+    saved_path = str(tmp_path / FILE_NAME)
+    nvme_mgr = SparkNVMeOffloadingManager(
+        num_slots=32,
+        slab_bytes=4096,
+        boot_epoch=1234,
+        min_offload_tokens=0,
+        saved=SavedSlots(
+            saved_path,
+            num_slots=32,
+            slab_bytes=4096,
+            identity=identity_digest("sink-corrupt-test", ()),
+        ),
+    )
+
+    bad = _make_request("a", prompt_len=48, max_tokens=8)
+    peer = _make_request("b", prompt_len=48, max_tokens=4)
+    assert len(bad.block_hashes) == 3 and len(peer.block_hashes) == 3
+
+    bad_nvme_ctx = SimpleNamespace(req_id="a", num_prompt_tokens=48, num_tokens=48)
+    peer_nvme_ctx = SimpleNamespace(req_id="b", num_prompt_tokens=48, num_tokens=48)
+    bad_keys = [make_offload_key(h, 0) for h in bad.block_hashes]
+    peer_keys = [make_offload_key(h, 0) for h in peer.block_hashes]
+
+    peer_store = nvme_mgr.prepare_store(
+        peer_keys, peer_nvme_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    nvme_mgr.on_step_end(
+        StepEndContext(
+            transfers=(
+                CompletedTransfer(
+                    keys=tuple(peer_store.keys_to_store),
+                    req_context=peer_nvme_ctx,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=True,
+                ),
+            )
+        )
+    )
+    # First two chunks of "a" already stored on NVMe, third chunk still in flight.
+    ready_store = nvme_mgr.prepare_store(
+        bad_keys[:2], bad_nvme_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    nvme_mgr.on_step_end(
+        StepEndContext(
+            transfers=(
+                CompletedTransfer(
+                    keys=tuple(ready_store.keys_to_store),
+                    req_context=bad_nvme_ctx,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=True,
+                ),
+            )
+        )
+    )
+    inflight_store = nvme_mgr.prepare_store(
+        bad_keys[2:], bad_nvme_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert list(inflight_store.keys_to_store) == bad_keys[2:]
+
+    req_state = SimpleNamespace(
+        max_offload_tokens=None,
+        load_failed=False,
+        group_states=(SimpleNamespace(offload_keys=tuple(bad_keys)),),
+        load_sources={},
+        transfer_jobs={1},
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+        KVConnectorMetadata,
+    )
+
+    class _StubOffloadConnector(KVConnectorBase_V1):
+        def __init__(self) -> None:
+            self._connector_metadata = None
+            self._kv_cache_manager = None
+            self.connector_scheduler = SimpleNamespace(
+                manager=nvme_mgr,
+                config=SimpleNamespace(
+                    kv_group_configs=(SimpleNamespace(group_idx=0),)
+                ),
+                _req_status={"a": req_state},
+                _job_statuses={1: SimpleNamespace(keys=tuple(bad_keys[2:]))},
+            )
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            pass
+
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            pass
+
+        def save_kv_layer(self, layer_name: str, kv_layer, attn_metadata, **kwargs) -> None:
+            pass
+
+        def wait_for_save(self) -> None:
+            pass
+
+        def get_num_new_matched_tokens(self, request, num_computed_tokens: int):
+            return 0, False
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens: int) -> None:
+            pass
+
+        def build_connector_meta(self, scheduler_output) -> KVConnectorMetadata:
+            return KVConnectorMetadata()
+
+    scheduler.connector = _StubOffloadConnector()
+
+    scheduler.add_request(bad)
+    scheduler.add_request(peer)
+    worker = ScriptedWorker(scheduler, {"a": SAY_HI, "b": SAY_HI}, 2)
+
+    seen_a_steps = 0
+    orig_execute = worker.execute
+
+    def execute_with_fault(so: SchedulerOutput) -> ModelRunnerOutput:
+        nonlocal seen_a_steps
+        if "a" in so.num_scheduled_tokens and seen_a_steps == 0:
+            probe_before = _make_request("a-probe", prompt_len=48, max_tokens=4)
+            assert scheduler.kv_cache_manager.get_num_cached_tokens(probe_before) >= 32
+        out = orig_execute(so)
+        if "a" in so.num_scheduled_tokens:
+            seen_a_steps += 1
+            if (not fault_on_decode and seen_a_steps == 1) or (
+                fault_on_decode and seen_a_steps == 2
+            ):
+                events = dict(out.sink_events or {})
+                events["a"] = SinkEvent(
+                    SinkOutcome.CORRUPTED,
+                    SinkRow.DRAFT_ZERO if fault_on_decode else SinkRow.PROMPT,
+                    0,
+                    -1,
+                    value=float("inf") if fault_on_decode else float("nan"),
+                    value_row=0,
+                )
+                out.sink_events = events
+        return out
+
+    worker.execute = execute_with_fault  # type: ignore[method-assign]
+    run = drive(scheduler, worker, async_scheduling=async_scheduling)
+    assert run.finished["a"].error.code == "numerical_corruption"
+    assert run.emitted["b"] == expected_reply(SAY_HI, 4)
+    assert bad.status == RequestStatus.FINISHED_ERROR
+    assert req_state.max_offload_tokens == 0 and req_state.load_failed is True
+
+    # Complete the in-flight worker store; the poisoned slab must never become ready.
+    nvme_mgr.on_step_end(
+        StepEndContext(
+            transfers=(
+                CompletedTransfer(
+                    keys=tuple(inflight_store.keys_to_store),
+                    req_context=bad_nvme_ctx,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=True,
+                ),
+            )
+        )
+    )
+    nvme_mgr.on_request_finished(bad_nvme_ctx)
+
+    # Same-prefix retry gets 0 cached GPU tokens and MISSes on NVMe, while peer hits both.
+    retry = _make_request("a-retry", prompt_len=48, max_tokens=4)
+    peer_retry = _make_request("b-retry", prompt_len=48, max_tokens=4)
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(retry) == 0
+    assert scheduler.kv_cache_manager.get_computed_blocks(retry)[1] == 0
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(peer_retry) >= 32
+    check_ctx = SimpleNamespace(req_id="check", num_prompt_tokens=48, num_tokens=48)
+    assert all(nvme_mgr.lookup(k, check_ctx) is LookupResult.MISS for k in bad_keys)
+    assert all(nvme_mgr.lookup(k, check_ctx) is LookupResult.HIT for k in peer_keys)
+
+    nvme_mgr.shutdown()
+    reloaded = SparkNVMeOffloadingManager(
+        num_slots=32,
+        slab_bytes=4096,
+        boot_epoch=5678,
+        min_offload_tokens=0,
+        saved=SavedSlots(
+            saved_path,
+            num_slots=32,
+            slab_bytes=4096,
+            identity=identity_digest("sink-corrupt-test", ()),
+        ),
+    )
+    try:
+        assert all(reloaded.lookup(k, check_ctx) is LookupResult.MISS for k in bad_keys)
+        assert all(reloaded.lookup(k, check_ctx) is LookupResult.HIT for k in peer_keys)
+    finally:
+        reloaded.shutdown()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("num_drafts", [None, 2])
 @pytest.mark.parametrize("max_num_batched_tokens", [8192, 16])
 def test_prompt_logprobs_go_out_with_the_held_first_token(
@@ -1267,154 +1485,18 @@ def test_usage_reports_zero_flags_with_the_detector_on():
     assert run.finished["a"].sink_metrics == RequestSinkMetrics()
 
 
-def _served(architecture: str, additional_config: dict | None = None):
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        model_config=SimpleNamespace(architecture=architecture),
-        additional_config=additional_config or {},
-    )
-
-
-@pytest.fixture
-def unset_sink_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    for name in (
-        "VLLM_SINK_DETECTOR_COLUMN",
-        "VLLM_SINK_DETECTOR_THRESHOLD",
-        "VLLM_SINK_REJECTION",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    return monkeypatch
-
-
-def test_sink_config_off_by_default_for_deepseek_v41(unset_sink_env):
-    assert SinkConfig.for_model(_served("DeepseekV41ForCausalLM")) is None
-
-
-def test_sink_config_enabled_via_additional_config(unset_sink_env):
-    config = SinkConfig.for_model(
-        _served("DeepseekV41ForCausalLM", {"sink": {"enabled": True}})
-    )
-    assert config == SinkConfig(
-        column=2455, threshold=85000.0, rejection=True, max_retries=3
-    )
-    assert config.num_alternates == 3
-
-    detector_only = SinkConfig.for_model(
-        _served(
-            "DeepseekV41ForCausalLM",
-            {"sink": {"enabled": True, "rejection": False}},
+def test_sinks_are_rejected_on_every_model_with_a_calibrated_channel():
+    assert SINK_CONFIGS == {
+        "DeepseekV41ForCausalLM": SinkConfig(
+            column=2455,
+            threshold=70000.0,
+            max_retries=3,
+            low_threshold=40000.0,
+            bos_cos_threshold=0.7,
         )
-    )
-    assert detector_only == SinkConfig(
-        column=2455, threshold=85000.0, rejection=False, max_retries=3
-    )
-    assert detector_only.num_alternates == 0
-    assert detector_only.has_secondary_gate is False
-
-    two_tier = SinkConfig.for_model(
-        _served(
-            "DeepseekV41ForCausalLM",
-            {
-                "sink": {
-                    "enabled": True,
-                    "threshold": 70000.0,
-                    "low_threshold": 40000.0,
-                    "bos_cos_threshold": 0.75,
-                }
-            },
-        )
-    )
-    assert two_tier == SinkConfig(
-        column=2455,
-        threshold=70000.0,
-        rejection=True,
-        max_retries=3,
-        low_threshold=40000.0,
-        bos_cos_threshold=0.75,
-    )
-    assert two_tier.has_secondary_gate is True
-
-    with pytest.raises(ValueError, match="set together"):
-        SinkConfig.for_model(
-            _served(
-                "DeepseekV41ForCausalLM",
-                {"sink": {"enabled": True, "low_threshold": 40000.0}},
-            )
-        )
-    with pytest.raises(ValueError, match="low_threshold"):
-        SinkConfig.for_model(
-            _served(
-                "DeepseekV41ForCausalLM",
-                {
-                    "sink": {
-                        "enabled": True,
-                        "threshold": 70000.0,
-                        "low_threshold": 70000.0,
-                        "bos_cos_threshold": 0.75,
-                    }
-                },
-            )
-        )
-    with pytest.raises(ValueError, match="bos_cos_threshold"):
-        SinkConfig.for_model(
-            _served(
-                "DeepseekV41ForCausalLM",
-                {
-                    "sink": {
-                        "enabled": True,
-                        "threshold": 70000.0,
-                        "low_threshold": 40000.0,
-                        "bos_cos_threshold": 1.5,
-                    }
-                },
-            )
-        )
-
-
-def test_sink_config_disabled_in_additional_config_overrides_env(unset_sink_env):
-    unset_sink_env.setenv("VLLM_SINK_REJECTION", "1")
-    assert (
-        SinkConfig.for_model(
-            _served("DeepseekV41ForCausalLM", {"sink": {"enabled": False}})
-        )
-        is None
-    )
-
-
-def test_sink_config_enabled_via_env_fallback(unset_sink_env):
-    unset_sink_env.setenv("VLLM_SINK_REJECTION", "1")
-    config = SinkConfig.for_model(_served("DeepseekV41ForCausalLM"))
-    assert config == SinkConfig(
-        column=2455, threshold=85000.0, rejection=True, max_retries=3
-    )
-    assert config.num_alternates == 3
-
-
-def test_sink_config_switched_off(unset_sink_env):
-    unset_sink_env.setenv("VLLM_SINK_REJECTION", "0")
-    assert SinkConfig.for_model(_served("DeepseekV41ForCausalLM")) is None
-
-
-def test_sink_config_off_for_other_models(unset_sink_env):
-    assert SinkConfig.for_model(_served("OPTForCausalLM")) is None
-    unset_sink_env.setenv("VLLM_SINK_REJECTION", "1")
-    with pytest.raises(ValueError, match="no sink channel"):
-        SinkConfig.for_model(_served("OPTForCausalLM"))
-
-
-def test_sink_config_explicit_column_runs_the_detector_alone(unset_sink_env):
-    unset_sink_env.setenv("VLLM_SINK_REJECTION", "0")
-    unset_sink_env.setenv("VLLM_SINK_DETECTOR_COLUMN", "17")
-    with pytest.raises(ValueError, match="THRESHOLD"):
-        SinkConfig.for_model(_served("OPTForCausalLM"))
-    unset_sink_env.setenv("VLLM_SINK_DETECTOR_THRESHOLD", "100")
-    assert SinkConfig.for_model(_served("OPTForCausalLM")) == SinkConfig(
-        column=17, threshold=100.0, rejection=False, max_retries=3
-    )
-    # On the model with an entry, the explicit column replaces its own.
-    config = SinkConfig.for_model(_served("DeepseekV41ForCausalLM"))
-    assert config is not None and (config.column, config.rejection) == (17, False)
+    }
+    config = SINK_CONFIGS["DeepseekV41ForCausalLM"]
+    assert config.num_alternates == 3 and config.has_secondary_gate
 
 
 @pytest.mark.parametrize("rejection", [False, True])

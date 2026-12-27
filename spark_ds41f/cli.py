@@ -18,6 +18,7 @@ from .cluster import *  # noqa: F401,F403
 from .build import *  # noqa: F401,F403
 from .bench import *  # noqa: F401,F403
 from . import candidate as candidate_commands
+from . import train as train_commands
 
 def int_list(value: str) -> list[int]:
     try:
@@ -78,6 +79,11 @@ def parser() -> argparse.ArgumentParser:
         help="download and verify the configured model snapshot and optional GLP steering vector "
              "into each configured node's Hugging Face hub cache",
     )
+    doctor.add_argument(
+        "--check-gates", action="store_true",
+        help="check Hugging Face repository access and gated-agreement acceptance for the profile's "
+             "configured model, GLP vector, and LoRA adapter",
+    )
     doctor.set_defaults(func=command_doctor)
     fabric = commands.add_parser("topology", help="prepare a three- or four-node switchless configuration")
     fabric_commands = fabric.add_subparsers(dest="topology_command", required=True)
@@ -121,6 +127,10 @@ def parser() -> argparse.ArgumentParser:
     cluster_start.add_argument(
         "--unqualified-shape", action="store_true",
         help="start a recipe shape that no release benchmark has qualified for the recipe's image",
+    )
+    cluster_start.add_argument(
+        "--empty-kv-cache", action="store_true",
+        help="forget the conversations saved on NVMe instead of keeping them across this start",
     )
     cluster_start.add_argument(
         "--verbose", action="store_true", help="print each rank's docker command in the plan"
@@ -426,6 +436,7 @@ def parser() -> argparse.ArgumentParser:
     client.add_argument("arguments", nargs=argparse.REMAINDER, help="Sonar's own command and arguments")
     client.set_defaults(func=command_sonar)
     candidate_commands.add_parser(commands)
+    train_commands.add_parser(commands)
     return root
 
 

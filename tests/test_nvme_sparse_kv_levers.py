@@ -197,7 +197,7 @@ class TestNVMeSparseKVLevers(unittest.TestCase):
         self.assertIn("KV_SEG_MODE_SCATTER_2SEG", kv_c)
         self.assertIn("set_engram_active_flag", kv_c)
 
-        self.assertIn("#define ABI_VERSION 7", engram_c)
+        self.assertIn("#define ABI_VERSION 8", engram_c)
         self.assertIn("g_engram_active_readers", engram_c)
         self.assertIn("active_readers_flag_ptr", engram_c)
         self.assertIn("in_tail_pad", engram_c)
@@ -214,7 +214,6 @@ class TestNVMeSparseKVLevers(unittest.TestCase):
             slab_bytes=DS41_SLAB_BYTES,
             boot_epoch=0x12345678,
             min_offload_tokens=0,
-            eviction_policy="leaf_first",
         )
         # Ensure flat columnar arrays are used (no OrderedDict / _SlabEntry).
         self.assertFalse(hasattr(mgr, "_entries"))
@@ -300,7 +299,6 @@ class TestNVMeSparseKVLevers(unittest.TestCase):
                 slab_bytes=DS41_SLAB_BYTES,
                 boot_epoch=boot_epoch,
                 min_offload_tokens=0,
-                eviction_policy="leaf_first",
                 tokens_per_block=256,
                 selective_recall=True,
                 selective_recall_max_ext_tokens=512,

@@ -918,3 +918,104 @@ def test_permuted_zero_shard_placement_rank_order_sum_is_bit_exact(tp_size: int)
             for phys_r in range(tp_size):
                 m_rot = m_rot + moe_partials[perm[phys_r]].float()
             assert torch.equal(m_rot, m_ref)
+
+
+def test_only_tp7_leaves_a_rank_without_experts() -> None:
+    from spark_ds41.model.placement import last_shard_is_empty
+
+    original, block = 2304, 64
+    empty = []
+    for tp_size in range(1, 9):
+        padded = -(-original // (tp_size * block)) * block
+        if last_shard_is_empty(original, padded, tp_size):
+            empty.append(tp_size)
+    assert empty == [7]
+
+
+@pytest.mark.parametrize("some_rank_is_empty", [False, True])
+def test_banded_exchange_is_off_on_every_rank_when_one_has_no_experts(
+    monkeypatch: pytest.MonkeyPatch, some_rank_is_empty: bool
+) -> None:
+    """The rank without experts exchanges slice by slice. If the others ran the banded
+    exchange, the ranks would wait for different collectives."""
+    from spark_ds41.model import sp_prefill
+    from spark_ds41.tilelang import moe_experts
+
+    monkeypatch.setattr(
+        moe_experts,
+        "_kernels",
+        lambda: SimpleNamespace(default_moe_bands=lambda hidden: 4),
+    )
+    monkeypatch.setattr(
+        sp_prefill, "can_project_exchange_banded_current", lambda *args: True
+    )
+    monkeypatch.setattr(moe_experts, "_provided_mxfp8", lambda hidden_states: None)
+    ran = []
+    experts = moe_experts.TileLangExperts.__new__(moe_experts.TileLangExperts)
+    experts._some_rank_has_no_experts = some_rank_is_empty
+    experts._tails = experts._bases = experts._codes_2bit = experts._narrow = (None, None)
+    experts.quant_config = SimpleNamespace(w1_scale=None, w2_scale=None)
+    experts.defer_combine = experts.fold_shared = True
+    experts.combine_addend = torch.zeros(1)
+    experts._plan = SimpleNamespace(
+        can_run_banded=lambda rows, bands: True,
+        run_banded=lambda *args, **kwargs: ran.append("banded"),
+        run=lambda *args, **kwargs: ran.append("slices"),
+    )
+    rows, hidden, topk = 1024, 256, 8
+    output = torch.zeros(rows, hidden, dtype=torch.bfloat16)
+    experts.apply(
+        output=output,
+        hidden_states=torch.zeros_like(output),
+        w1=None,
+        w2=None,
+        topk_weights=torch.zeros(rows, topk),
+        topk_ids=torch.zeros(rows, topk, dtype=torch.int32),
+        activation=None,
+        global_num_experts=1,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=torch.zeros(16),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert ran == (["slices"] if some_rank_is_empty else ["banded"])
+
+
+def test_attention_some_rank_has_no_heads_matches_tp_1_through_8() -> None:
+    """o_groups = 8 leaves at least one zero-head rank on TP5, TP6, and TP7 only;
+    every rank on those shapes must agree so active ranks do not enter one-shot
+    direct_roce while zero-head ranks fall through to DirectMesh all_reduce."""
+    import math
+    from spark_ds41.model.placement import last_shard_is_empty
+
+    orig_groups = 8
+    empty_tps = []
+    for tp_size in range(1, 9):
+        padded_per_rank = math.ceil(orig_groups / tp_size)
+        if tp_size > 1 and last_shard_is_empty(orig_groups, padded_per_rank, tp_size):
+            empty_tps.append(tp_size)
+    assert empty_tps == [5, 6, 7]
+
+
+def test_chunked_uint8_image_rescale_is_zero_ulp_identical() -> None:
+    """4096-row sliced uint8 -> float32 -> bfloat16 image rescaling must match
+    the full-tensor expression bit-for-bit across all 256 uint8 values and multi-chunk rows."""
+    torch.manual_seed(41)
+    patches = torch.randint(0, 256, (9001, 768), dtype=torch.uint8)
+    patches[:256, 0] = torch.arange(256, dtype=torch.uint8)
+    expected = ((patches.to(torch.float32) / 255.0 - 0.5) / 0.5).to(torch.bfloat16)
+
+    flat = patches.reshape(-1, patches.shape[-1])
+    actual = torch.empty(patches.shape, dtype=torch.bfloat16)
+    out_flat = actual.reshape(-1, patches.shape[-1])
+    for start in range(0, flat.shape[0], 4096):
+        stop = min(start + 4096, flat.shape[0])
+        out_flat[start:stop].copy_(
+            ((flat[start:stop].to(torch.float32) / 255.0 - 0.5) / 0.5).to(
+                torch.bfloat16
+            )
+        )
+    assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))

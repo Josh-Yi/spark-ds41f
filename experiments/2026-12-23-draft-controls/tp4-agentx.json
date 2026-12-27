@@ -1,0 +1,6 @@
+{
+  "notes": "The AgentX trace replay arm of candidate-88 on this image.",
+  "extends": {
+    "config": "experiments/2026-12-23-draft-controls/agentx/tp4.json"
+  }
+}

@@ -43,7 +43,9 @@ one-variable environment sweep), "validate" (a trace arm: boot A, scenario
 traces, optional restart, per-node analysis in parallel while stopped), "kernel" (a
 kernel-lab bundle per node, run concurrently on the named nodes while the cluster is
 stopped) and "agentx" (SemiAnalysis AgentX's agent-trace replay at each concurrency point,
-each on a fresh boot after a clean-traffic check). Results keep the layout tables_arms.py reads.
+each on a fresh boot after a clean-traffic check) and "train" (one session of a LoRA
+training run, or one of its gates, while the cluster is stopped; bin/spark train writes
+these specs). Results keep the layout tables_arms.py reads.
 """
 from __future__ import annotations
 
@@ -73,7 +75,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import spark_ds41f as spark
-from spark_ds41f import functional_evidence, sonar
+from spark_ds41f import api_key, functional_evidence, sonar, train
 _agentx_loader = importlib.machinery.SourceFileLoader("agentx", str(ROOT / "scripts" / "agentx.py"))
 agentx = importlib.util.module_from_spec(importlib.util.spec_from_loader("agentx", _agentx_loader))
 _agentx_loader.exec_module(agentx)
@@ -99,6 +101,8 @@ PRODUCTION_CONFIG = spark.DEFAULT_CLUSTER_CONFIG
 TRACE_LOG_DIR = "/cache/spark-ds41f/moe-checksums"
 # Present while a gpu_clocks job has the SM clocks locked; restoring production resets them.
 GPU_CLOCKS_MARKER = LAB_HOME / "gpu-clocks-locked.json"
+# Present while a train job's containers may be up; restoring production removes them first.
+TRAINING_MARKER = LAB_HOME / "training.json"
 
 # Measurement profiles: (script, extra arguments, output stem). The bench command is built apart.
 # Every script is a Sonar command (spark_ds41f/sonar.py); their requests are those of the
@@ -134,6 +138,7 @@ PROFILES["release"] = {
                    "--prefill-text", "source", "--prefill-sizes", "1024,32768,131072,262144,524288,1000000",
                    "--prefill-repeats", "3", "--compare", "none"],
     "extras": [(_DETERMINISM, ["--tokens", "192", "--long-lines", "700", "--wide"], "determinism"),
+               (_DETERMINISM, ["--tokens", "192", "--long-lines", "700", "--wide", "--no-logprobs"], "greedy"),
                ("scripts/acceptance_sweep.py", ["--tokens", "256"], "sweep"),
                # One stream: twelve prompts one at a time (distinct_streams.py --streams 1 is one prompt).
                ("scripts/sonar_single.py", ["--tokens", "256", "--prompts", "12"], "c1-distinct"),
@@ -181,6 +186,23 @@ def write_json_atomic(path: Path, data: dict) -> None:
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+def claim_hold(hold: dict) -> None:
+    """Take the cluster if nobody has: another agent may have written its hold, by hand and
+    without the lock, since this process last looked."""
+    temporary = HOLD.with_name(f"{HOLD.name}.{os.getpid()}.claim")
+    with hold_lock():
+        temporary.write_text(json.dumps(hold, indent=2) + "\n", encoding="utf-8")
+        try:
+            if read_hold(LEGACY_HOLD) is not None:
+                raise FileExistsError
+            os.link(temporary, HOLD)  # fails if the file exists, unlike a rename
+        except FileExistsError:
+            holder = (read_hold() or {}).get("holder")
+            raise SystemExit(f"not opening: the cluster was taken by {holder!r} during the checks") from None
+        finally:
+            temporary.unlink()
 
 
 def production_configuration() -> tuple[dict, dict, dict]:
@@ -519,7 +541,10 @@ def describe_boot_probe(config: str, probe: dict) -> str | None:
     return text
 
 
-def boot(config: str, dry: bool = False) -> bool:
+def boot(config: str, dry: bool = False, keep_kv_cache: bool = False) -> bool:
+    """Start a profile. An arm begins without the conversations an earlier boot saved on
+    NVMe, so that a replay of the same prompts measures prefill and not the saved cache.
+    ``keep_kv_cache`` is for the restored production service and the test of that cache."""
     # A lab window restores the promoted physical fabric. It cannot undo
     # recabling or safely clean up a candidate with a different node set.
     candidate_nodes = spark.configuration(argparse.Namespace(cluster_config=config))[1]
@@ -532,7 +557,8 @@ def boot(config: str, dry: bool = False) -> bool:
     log(f"start {config}")
     started, lines = time.time(), []
     # Arms may change context or KV size; the node map is already pinned to production's above.
-    ok = spark_cli("--cluster-config", config, "cluster", "start", "--replace", "--change-shape", "--apply",
+    ok = spark_cli("--cluster-config", config, "cluster", "start", "--replace", "--change-shape",
+                   *([] if keep_kv_cache else ["--empty-kv-cache"]), "--apply",
                    dry=dry, capture=lines) == 0
     if not dry:
         ready = ready_seconds(lines)
@@ -935,10 +961,16 @@ def restore_production(dry: bool = False) -> bool:
         log("resetting the GPU clocks a lab job locked")
         if not dry:
             set_gpu_clocks(None)
+    if TRAINING_MARKER.exists():
+        log("removing the containers a train job left")
+        if not dry:
+            problems = train.remove_leftovers(TRAINING_MARKER)
+            if problems:
+                log("; ".join(problems))
     if not dry and production_live():
         log(f"{PRODUCTION_CONFIG} already serving")
         return True
-    ok = boot(PRODUCTION_CONFIG, dry=dry)
+    ok = boot(PRODUCTION_CONFIG, dry=dry, keep_kv_cache=True)
     if not dry:
         ok = production_live() and ok
         log("doctor --live " + ("OK" if ok else "FAILED"))
@@ -950,15 +982,26 @@ def container_name(config: str | None = None) -> str:
     return spark.read_cluster(config or PRODUCTION_CONFIG)["container"]["name"]
 
 
-def container_running(node: dict | None = None) -> bool:
-    """A serving container runs: production's, or one under any other serving name (an arm
+def container_running() -> bool:
+    """A serving container runs on this node: production's, or one under any other serving name (an arm
     from before the rename to spark-ds41f, dsv41-*, or after it)."""
     command = ["docker", "ps", "-q", *spark.serving_filters(spark.read_cluster(PRODUCTION_CONFIG))]
-    if node is None:
-        output = subprocess.run(command, text=True, capture_output=True).stdout
-    else:
-        output = spark.run_ssh(nodes_config(), node, *command).stdout
-    return bool(output.strip())
+    return bool(subprocess.run(command, text=True, capture_output=True).stdout.strip())
+
+
+def running_anywhere() -> bool:
+    """container_running() on any node: when the head's engine dies the other ranks keep
+    their memory. A node that does not answer counts as running."""
+    if container_running():
+        return True
+    nodes = nodes_config()
+    command = ["docker", "ps", "-q", *spark.serving_filters(spark.read_cluster(PRODUCTION_CONFIG))]
+    for node in nodes["nodes"]:
+        if not node["head"]:
+            result = spark.run_probe(nodes, node, *command)
+            if result.returncode or result.stdout.strip():
+                return True
+    return False
 
 
 def other_engines(config: str) -> list[tuple[str, str | None]]:
@@ -1025,7 +1068,7 @@ def window_open(minutes: int, note: str, dry: bool = False) -> None:
     if not idle_for(30):
         raise SystemExit("not opening: the cluster is serving requests")
     hold = new_hold(minutes, note)
-    write_json_atomic(HOLD, hold)
+    claim_hold(hold)
     log(f"window {hold['window']} open until {hold['expected_end'] or 'released'}; "
         f"restores {PRODUCTION_CONFIG}")
     watchdog_log = ROOT / "results" / "private" / "lab" / f"watchdog-{hold['window']}.log"
@@ -1131,8 +1174,12 @@ def window_close(
     return ok
 
 
+RESTORE_ATTEMPTS = 4  # a failed restore refreshes the heartbeat, so tries are max_age apart
+
+
 def watchdog(max_age: int, once: bool) -> None:
     log(f"watchdog: heartbeat limit {max_age} s")
+    attempts = 0
     while True:
         hold = read_hold()
         if not hold_is_ours(hold):
@@ -1142,13 +1189,22 @@ def watchdog(max_age: int, once: bool) -> None:
         if age > max_age:
             log(f"watchdog: heartbeat {age:.0f} s old; closing the window")
             outcome: dict[str, str] = {}
-            window_close(
-                "watchdog: stale heartbeat",
-                expected_window=hold.get("window"),
-                stale_heartbeat=hold.get("heartbeat"),
-                _outcome=outcome,
-            )
-            if outcome.get("status") == "refreshed" and not once:
+            try:
+                window_close(
+                    "watchdog: stale heartbeat",
+                    expected_window=hold.get("window"),
+                    stale_heartbeat=hold.get("heartbeat"),
+                    _outcome=outcome,
+                )
+            except (Exception, SystemExit) as error:
+                log(f"watchdog: restore raised {type(error).__name__}: {error}")
+                outcome["status"] = "failed"
+            if outcome.get("status") == "failed":
+                attempts += 1
+                if attempts >= RESTORE_ATTEMPTS:
+                    log(f"watchdog: giving up after {attempts} failed restores; the hold stays")
+                    return
+            if outcome.get("status") in ("refreshed", "failed") and not once:
                 time.sleep(60)
                 continue
             return
@@ -1181,16 +1237,24 @@ def stop_step(job: dict) -> dict:
     return {"kind": "stop", "remove": bool(job.get("remove_stopped", False))}
 
 
+def train_steps(spec: dict, job: dict) -> list[dict]:
+    """One training session or gate (spark_ds41f/train.py): it needs the memory serving uses."""
+    return [stop_step(job), {**job, "out": f"results/private/lab/{spec['run']}"}]
+
+
 def boot_step(run: str, arm: dict, config: str) -> dict:
     """An arm's boot; with "memory_snapshot" (or "compact_memory") serving stops first and
     each node's free memory by block size is recorded, compacted first with "compact_memory";
-    with "startup_memory" each node's memory is sampled from the start command to ready."""
+    with "startup_memory" each node's memory is sampled from the start command to ready;
+    with "keep_kv_cache" the conversations the previous arm saved on NVMe stay."""
     step = {"kind": "boot", "config": config, "label": arm["label"]}
     if arm.get("memory_snapshot") or arm.get("compact_memory"):
         step.update(memory_out=f"results/private/determinism/{run}/memory-{arm['label']}.json",
                     compact=bool(arm.get("compact_memory")))
     if arm.get("startup_memory"):
         step["startup_memory_out"] = f"results/private/determinism/{run}/startup-memory-{arm['label']}.json"
+    if arm.get("keep_kv_cache"):
+        step["keep_kv_cache"] = True
     return step
 
 
@@ -1298,6 +1362,9 @@ def suite_steps(spec: dict, job: dict, arms: list[dict]) -> list[dict]:
                 again = job["reference_repeat"] if name == suites[0] else f"{job['reference_repeat']}-{name}"
                 table["argv"][1:1] = ["--reference-repeat", again]
                 table["reference_repeat"] = again
+        elif len(labels) < 3 and not name.startswith("release"):
+            # A single arm or a two-arm exploratory comparison has no repeat.
+            table["argv"].insert(1, "--report-only")
         steps.append(table)
     return steps
 
@@ -1632,7 +1699,7 @@ def plan_problems(steps: list[dict]) -> list[str]:
     Sonar arguments its parser rejects."""
     problems = []
     for step in steps:
-        if step["kind"] in ("boot", "image", "fabric"):
+        if step["kind"] in ("boot", "image", "fabric", "train"):
             if not (ROOT / step["config"]).is_file():
                 problems.append(f"arm configuration {step['config']} does not exist")
             else:
@@ -1643,6 +1710,8 @@ def plan_problems(steps: list[dict]) -> list[str]:
             problems.extend(reference_problems(step))
         if step["kind"] == "agentx_prepare":
             problems.extend(agentx_problems(step))
+        if step["kind"] == "train" and (ROOT / step["config"]).is_file():
+            problems.extend(train.step_problems(step))
         if step["kind"] not in ("script", "profile"):
             continue
         script, args = step["argv"][0], step["argv"][1:]
@@ -1677,7 +1746,7 @@ def arm_problems(config: str) -> list[str]:
     locks, kernel backend, topology and benchmark reference), so a refusal shows before
     the window stops serving."""
     cluster, nodes, upstreams = spark.configuration(argparse.Namespace(cluster_config=config))
-    return spark.local_doctor(cluster, nodes, upstreams)
+    return spark.split_findings(spark.local_doctor(cluster, nodes, upstreams))[0]
 
 
 def suite_problems(step: dict) -> list[str]:
@@ -1709,7 +1778,7 @@ def suite_problems(step: dict) -> list[str]:
 def plan(spec: dict) -> list[dict]:
     builders = {"measure": measure_steps, "validate": validate_steps, "kernel": kernel_steps,
                 "profile": profile_steps, "sync": sync_steps, "fabric": fabric_steps, "image": image_steps,
-                "gpu_clocks": gpu_clocks_steps, "agentx": agentx_steps}
+                "gpu_clocks": gpu_clocks_steps, "agentx": agentx_steps, "train": train_steps}
     steps = []
     for job in spec["jobs"]:
         if job["kind"] not in builders:
@@ -1723,6 +1792,8 @@ def describe_step(step: dict) -> str:
         memory = (", compact memory first" if step.get("compact") else ", memory snapshot first") if step.get("memory_out") else ""
         if step.get("startup_memory_out"):
             memory += ", memory sampled to ready"
+        if step.get("keep_kv_cache"):
+            memory += ", saved conversations kept"
         return f"boot {step['config']} ({step['label']}{memory})"
     if step["kind"] == "cli":
         return "bin/spark " + shlex.join(step["argv"])
@@ -1754,6 +1825,9 @@ def describe_step(step: dict) -> str:
         return (f"unless this host has rebuilt {step['dataset']} for seed {step['seed']}: stop serving, then "
                 + shlex.join(agentx_prepare_command(step)[1:]) if (ROOT / step["config"]).is_file()
                 else f"rebuild {step['dataset']} (arm {step['config']} missing)")
+    if step["kind"] == "train":
+        return (f"training gate {step['gate']} ({step['config']})" if step.get("gate")
+                else f"train {step['name']} for up to {step['hours']:g} h ({step['config']})")
     if step["kind"] == "agentx":
         return (f"agentx {step['label']}: {step['concurrency']} sessions, {step['duration']} s measured, "
                 f"{step['dataset']} seed {step['seed']} > {step['out']}")
@@ -1774,7 +1848,7 @@ def run_script(step: dict) -> int:
         raise FileExistsError(f"prior evidence exists: {evidence_out}")
     with out.open("x" if declared else "w") as handle:
         code = subprocess.run([sys.executable, *step_argv(step)], cwd=ROOT, stdout=handle,
-                              stderr=subprocess.STDOUT).returncode
+                              stderr=subprocess.STDOUT, env=api_key.script_environment()).returncode
     if not declared:
         return code
     result = functional_evidence.evaluate(out, step["evidence"])
@@ -1806,7 +1880,7 @@ def fresh_inventory(config: str | None = None) -> None:
 
 def analyze(step: dict) -> dict:
     """analyze_trace4.py per node, the three nodes concurrently (cluster stopped: memory is free)."""
-    if container_running():
+    if running_anywhere():
         raise SystemExit("analysis needs the cluster stopped")
     config = spark.read_cluster(step["config"])
     image = config["container"]["image"]
@@ -1861,7 +1935,7 @@ def profile_workload(step: dict) -> None:
                                          f"{container_dir}/{workload}"))
     with (out / f"{workload}.json").open("w") as handle:
         code = subprocess.run([sys.executable, *step_argv(step)], cwd=ROOT, stdout=handle,
-                              stderr=subprocess.STDOUT).returncode
+                              stderr=subprocess.STDOUT, env=api_key.script_environment()).returncode
     log(f"profile {step['label']} {workload} exit {code}")
     if code:
         raise RuntimeError(f"profile {step['label']} {workload} failed with exit {code}; see {out / (workload + '.json')}")
@@ -1897,7 +1971,7 @@ def profile_workload(step: dict) -> None:
 def profile_costs(step: dict) -> None:
     """summarize_kernels.py per arm, workload and rank (three at a time), then analyze_costs.py of
     each arm against the first, rank by rank; the cluster is stopped, so memory is free."""
-    if container_running():
+    if running_anywhere():
         raise SystemExit("kernel summaries need the cluster stopped")
     image = spark.read_cluster(step["config"])["container"]["image"]
     experiment, out = ROOT / step["experiment"], ROOT / step["out"]
@@ -2324,6 +2398,7 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
     validated = False
     restart = False
     booted = None  # the arm serving now: its container is the one sampled and whose logs are kept
+    failed_checks = []
     failed_points = []  # agentx points that failed; the job goes on to the next point's boot
     for step in steps:
         hold = read_hold()
@@ -2367,7 +2442,7 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
                 samplers = (start_memory_samplers(ROOT / step["startup_memory_out"].removesuffix(".json"))
                             if step.get("startup_memory_out") else None)
                 try:
-                    started = boot(step["config"])
+                    started = boot(step["config"], keep_kv_cache=step.get("keep_kv_cache", False))
                 finally:
                     if samplers is not None:
                         startup = stop_memory_samplers(samplers)
@@ -2413,7 +2488,7 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
                 if agentx_prepared(step):
                     log(f"{step['dataset']} seed {step['seed']} already rebuilt on this host")
                 else:
-                    if container_running() and not stop_cluster():
+                    if running_anywhere() and not stop_cluster():
                         failed = "stop before the AgentX rebuild failed"
                         break
                     code = run_logged(agentx_prepare_command(step), step["out"])
@@ -2444,6 +2519,13 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
                     # The rest of the job must not run on the code this process loaded.
                     restart = True
                     break
+            elif step["kind"] == "train":
+                why = train.run_step(
+                    step, log=log, marker=TRAINING_MARKER, request=lambda: window_should_close(read_hold() or {}),
+                    hold_lost=lambda: (read_hold() or {}).get("window") != window_id)
+                if why:
+                    failed = why
+                    break
             elif step["kind"] == "gpu_clocks":
                 if not set_gpu_clocks(step["lock"]):
                     failed = "GPU clock change failed"
@@ -2458,8 +2540,13 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
                 save_curves(step)
             elif step["kind"] == "table":
                 if (ROOT / step["argv"][0]).exists():
-                    run_script(step)
+                    code = run_script(step)
+                    if code and step["argv"][0] == "scripts/sonar_table.py":
+                        # Keep all companion tables even if the first one fails.
+                        failed_checks.append(step["out"])
                     table = (ROOT / step["out"]).read_text()
+                elif step["argv"][0] == "scripts/sonar_table.py":
+                    raise FileNotFoundError(step["argv"][0])
                 else:  # an experiment without tables_arms.py: each workload's summary line per arm
                     table = summary_lines(step.get("summaries", []))
                     (ROOT / step["out"]).parent.mkdir(parents=True, exist_ok=True)
@@ -2472,7 +2559,7 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
             elif step["kind"] == "fresh_inventory":
                 fresh_inventory(step.get("config"))
             elif step["kind"] == "stop":
-                if (step.get("remove") or container_running()) and not stop_cluster(remove=step.get("remove", False)):
+                if (step.get("remove") or running_anywhere()) and not stop_cluster(remove=step.get("remove", False)):
                     failed = "stop failed"
                     break
             elif step["kind"] == "analyze":
@@ -2495,13 +2582,21 @@ def execute(spec: dict, dry: bool, keep_open: bool, close_on_failure: bool = Tru
                 for verdict in verdicts:
                     log(f"kernel {verdict['bundle']}@{verdict['node']}: "
                         f"{'pass' if verdict.get('passed') else 'FAIL'} ({verdict.get('seconds', '?')} s)")
-                log(f"kernel verdicts {'agree' if verdicts_agree(verdicts) else 'DISAGREE'} across nodes")
-        except Exception as error:  # a step that raises fails the run; the window still closes
+                agree = verdicts_agree(verdicts)
+                log(f"kernel verdicts {'agree' if agree else 'DISAGREE'} across nodes")
+                # Two nodes can agree on the same failed test. Preserve every
+                # result in the round and propagate failure to the queue.
+                if (not agree or not verdicts or len(verdicts) != len(step["bundles"])
+                        or any(v.get("passed") is not True for v in verdicts)):
+                    failed_checks.append(f"{step['out']}/verdicts.json")
+        except (Exception, SystemExit) as error:  # a step that raises fails the run; the window still closes
             log("".join(traceback.format_exception(error)).rstrip())
             failed = f"{describe_step(step)} raised {type(error).__name__}: {error}"
             break
     stop_beating.set()
     beater.join()
+    if failed_checks and not failed:
+        failed = f"qualification failed in {', '.join(failed_checks)}"
     if failed_points and not failed:
         failed = f"agentx points failed: {', '.join(failed_points)}"
     if restart:
@@ -2691,7 +2786,7 @@ def suite_verdict(lines: list[str]) -> dict:
     summary = next((line.strip("= \n") for line in reversed(lines)
                     if re.search(r"\b\d+ (passed|failed|errors?|skipped)\b", line)), "")
     verdict = {
-        "passed": not failed and re.search(r"\b\d+ passed\b", summary) is not None
+        "passed": not failed and re.search(r"\b[1-9]\d* passed\b", summary) is not None
                   and re.search(r"\b\d+ (failed|errors?)\b", summary) is None,
         "summary": summary,
         "failed": failed,

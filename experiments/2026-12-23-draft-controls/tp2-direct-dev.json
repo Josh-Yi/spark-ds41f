@@ -1,0 +1,6 @@
+{
+  "notes": "candidate-88's tp2-direct test profile on r7.",
+  "extends": {
+    "config": "experiments/2026-12-23-draft-controls/break-even/tp2-direct.json"
+  }
+}

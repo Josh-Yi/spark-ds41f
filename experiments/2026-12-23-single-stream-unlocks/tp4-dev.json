@@ -1,0 +1,11 @@
+{
+  "notes": "experiments/2026-12-23-single-stream-unlocks/tp4.json in development mode for mid_cut recording, gate, and screen.",
+  "extends": {
+    "config": "experiments/2026-12-23-single-stream-unlocks/tp4.json"
+  },
+  "set": {
+    "environment": {
+      "VLLM_SERVER_DEV_MODE": "1"
+    }
+  }
+}

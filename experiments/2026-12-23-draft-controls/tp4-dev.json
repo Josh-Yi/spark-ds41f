@@ -1,0 +1,6 @@
+{
+  "notes": "candidate-88's tp4 test profile on r7 with direct_roce=one-step.",
+  "extends": {
+    "config": "experiments/2026-12-23-draft-controls/break-even/tp4.json"
+  }
+}

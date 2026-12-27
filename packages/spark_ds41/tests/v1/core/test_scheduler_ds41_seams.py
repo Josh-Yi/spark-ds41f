@@ -389,6 +389,31 @@ def test_unexpected_kv_completion_does_not_free_active_request(direction):
     assert not scheduler.finished_recving_kv_req_ids
 
 
+def test_priority_running_encoder_eviction_before_allocation(monkeypatch):
+    scheduler = create_scheduler()
+    scheduler.policy = type(scheduler.policy).PRIORITY
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=8192)
+    request = create_requests(
+        num_requests=1, num_tokens=250,
+        mm_positions=[[PlaceholderRange(offset=50, length=100)]],
+    )[0]
+    request.status = RequestStatus.RUNNING
+    scheduler.requests[request.request_id] = request
+    scheduler.running.append(request)
+    planned = []
+
+    def plan(req, computed, tokens, budget, **kwargs):
+        planned.append(req.request_id)
+        # A zero-token step reaches the eviction bookkeeping before any
+        # successful allocation can initialize a local request_id.
+        return [], 0, budget, [], [], [("evicted-image", 1)]
+
+    monkeypatch.setattr(scheduler, "_plan_encoder_inputs", plan)
+    output = scheduler.schedule()
+    assert planned and set(planned) == {request.request_id}
+    assert request.request_id not in output.num_scheduled_tokens
+
+
 def test_free_encoder_inputs_defers_for_eagle_lookahead():
     """With EAGLE speculative decoding, the encoder input is retained one extra
     position so the drafter's +1 look-ahead mm-embedding gather (which reads one
@@ -468,32 +493,3 @@ def test_update_draft_token_ids_in_output_strips_padding():
         -1,
     ]
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
-
-
-def test_pp_async_balances_decode_microbatches(monkeypatch):
-    """Under PP>1 + async scheduling, cap per-step running decodes at
-    ceil(decode_running / pp_size) so concurrent requests split evenly
-    across pipeline stages instead of piling into one microbatch."""
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "device_count", lambda: 2)
-    scheduler = create_scheduler(
-        async_scheduling=True,
-        pipeline_parallel_size=2,
-        max_num_seqs=8,
-    )
-    reqs = create_requests(num_requests=2, num_tokens=4)
-    for req in reqs:
-        req.num_computed_tokens = 4
-        req.append_output_token_ids(1)
-        req.status = RequestStatus.RUNNING
-        scheduler.running.append(req)
-        scheduler.requests[req.request_id] = req
-        blocks = scheduler.kv_cache_manager.allocate_slots(req, 4)
-        assert blocks is not None
-
-    out0 = scheduler.schedule()
-    out1 = scheduler.schedule()
-    assert len(out0.scheduled_cached_reqs.req_ids) == 1
-    assert len(out1.scheduled_cached_reqs.req_ids) == 1
-    assert out0.scheduled_cached_reqs.req_ids[0] != out1.scheduled_cached_reqs.req_ids[0]

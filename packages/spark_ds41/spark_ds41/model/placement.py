@@ -30,6 +30,12 @@ def is_balanced_placement_enabled() -> bool:
     return True
 
 
+def last_shard_is_empty(original: int, padded_per_shard: int, tp_size: int) -> bool:
+    """Whether padding ``original`` columns to ``tp_size`` equal shards leaves the last
+    shard with padding only. Every rank can answer it alone, whichever shard it holds."""
+    return (tp_size - 1) * padded_per_shard >= original
+
+
 def _assign_layer(
     tp_size: int,
     shard_costs: tuple[float, ...],
@@ -136,6 +142,21 @@ def compute_cluster_shard_plan(
             )
 
     return tuple(attn_perms), tuple(moe_perms)
+
+
+def full_head_groups_supported(rank_groups: tuple[int, ...], *, uneven: bool) -> bool:
+    """Whether ranks holding ``rank_groups`` output groups can each prefill all heads.
+
+    Every rank must hold at least one group. An even split always qualifies. With
+    ``uneven``, so does one whose last rank alone holds fewer (3, 3, 2 on three
+    nodes): it is asked for per shape, because the full weights cost each node about
+    2 GiB. A rank without heads (five to seven nodes) is not supported.
+    """
+    if len(rank_groups) < 2 or min(rank_groups) <= 0:
+        return False
+    if len(set(rank_groups)) == 1:
+        return True
+    return uneven and len(set(rank_groups[:-1])) == 1 and rank_groups[-1] < rank_groups[0]
 
 
 def _extract_geometry(hf_config: Any) -> tuple[int, int, int, int]:

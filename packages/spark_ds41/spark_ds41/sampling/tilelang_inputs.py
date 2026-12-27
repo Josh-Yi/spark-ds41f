@@ -1902,45 +1902,23 @@ def combine_sampled_and_draft_tokens_kernel(
             # Requests without drafts are never clamped.
             cut = T.alloc_var(T.int32, init=block + 1)
             if seq > prefill and num_drafts > 0:
-                if log_tau > T.float32(0.0):
-                    # Positive log_tau encodes row_cost rc > 0 for exact per-step
-                    # utility maximization argmax_{n in 0..num_drafts} K(n)/(1 + rc*(n+1)).
-                    rc = log_tau
-                    best_cut = T.alloc_var(T.int32, init=0)
-                    best_util = T.alloc_var(
-                        T.float32, init=T.float32(1.0) / (T.float32(1.0) + rc)
-                    )
-                    prod = T.alloc_var(T.float32, init=T.float32(1.0))
-                    expected_toks = T.alloc_var(T.float32, init=T.float32(1.0))
-                    for j in tuple(range(drafts)):
-                        if j < num_drafts:
-                            prod = prod * confs[j]
-                            expected_toks = expected_toks + prod
-                            util_j = expected_toks / (
-                                T.float32(1.0) + rc * T.float32(j + 2)
-                            )
-                            if util_j > best_util:
-                                best_util = util_j
-                                best_cut = j + 1
-                    cut = best_cut
-                else:
-                    survival = T.alloc_local((block,), T.float32)
-                    for j in tuple(range(block)):
-                        if j < drafts:
-                            survival[j] = T.log(
-                                T.if_then_else(j < num_drafts, confs[j], T.float32(1.0))
-                            )
-                        else:
-                            survival[j] = T.log(T.float32(1.0))
-                    for stride in scan_strides:
-                        # Descending, so each lane adds its neighbour's sum of the
-                        # previous stage, as the warp's shuffles do.
-                        for j in tuple(range(block - 1, stride - 1, -1)):
-                            survival[j] = survival[j - stride] + survival[j]
-                    cut = 0
-                    for j in tuple(range(block)):
-                        if survival[j] >= log_tau and j < num_drafts:
-                            cut = cut + 1
+                survival = T.alloc_local((block,), T.float32)
+                for j in tuple(range(block)):
+                    if j < drafts:
+                        survival[j] = T.log(
+                            T.if_then_else(j < num_drafts, confs[j], T.float32(1.0))
+                        )
+                    else:
+                        survival[j] = T.log(T.float32(1.0))
+                for stride in scan_strides:
+                    # Descending, so each lane adds its neighbour's sum of the
+                    # previous stage, as the warp's shuffles do.
+                    for j in tuple(range(block - 1, stride - 1, -1)):
+                        survival[j] = survival[j - stride] + survival[j]
+                cut = 0
+                for j in tuple(range(block)):
+                    if survival[j] >= log_tau and j < num_drafts:
+                        cut = cut + 1
                 for j in T.unroll(block):
                     if j < num_drafts and j >= cut:
                         is_padding[query_end - num_drafts + j] = T.uint8(1)
@@ -2177,25 +2155,25 @@ def post_update_kernel(
             if i < count:
                 all_token_ids[req, total + i] = T.cast(tokens[i], T.int32)
         if bin_counts:
-            firsts = []
+            # Each distinct token's occurrences, at the first column that holds it, and 0
+            # in every other column. One comparison a statement: a condition over all
+            # the columns took two minutes to compile at 31.
+            times = T.alloc_local((width,), T.int32)
             for i in tuple(range(width)):
-                first = i < count
-                for j in tuple(range(i)):
-                    first = first and tokens[j] != tokens[i]
-                firsts.append(first)
+                times[i] = T.cast(i < count, T.int32)
+            for i in tuple(range(width)):
+                for j in tuple(range(i + 1, width)):
+                    same = T.cast(tokens[j] == tokens[i] and j < count, T.int32)
+                    times[i] = times[i] + T.min(times[i], 1) * same
+                    times[j] = times[j] * (1 - same)
             counts = T.alloc_local((width,), T.int32)
             for i in tuple(range(width)):
                 counts[i] = T.if_then_else(
-                    firsts[i], output_bin_counts[req, tokens[i]], 0
+                    times[i] > 0, output_bin_counts[req, tokens[i]], 0
                 )
             for i in tuple(range(width)):
-                if firsts[i]:
-                    occurrences = T.cast(i < count, T.int32)
-                    for j in tuple(range(i + 1, width)):
-                        occurrences = occurrences + T.cast(
-                            j < count and tokens[j] == tokens[i], T.int32
-                        )
-                    output_bin_counts[req, tokens[i]] = counts[i] + occurrences
+                if times[i] > 0:
+                    output_bin_counts[req, tokens[i]] = counts[i] + times[i]
         delta = query_len - rejected
         if delta != 0:
             num_computed_tokens[req] = computed + delta

@@ -392,10 +392,6 @@ class RecipeTest(unittest.TestCase):
             "tp6-switched": False,
             "tp7-switched": False,
             "tp8-switched": False,
-            "pp2-tp2-ring": True,
-            "pp2-tp2-switched": True,
-            "pp2-tp3-switched": True,
-            "pp2-tp4-switched": True,
         }
         self.assertEqual(set(self.recipe["shapes"]), set(expected))
         for name, on_disk in expected.items():
@@ -443,10 +439,6 @@ class RecipeTest(unittest.TestCase):
             "tp2-direct": ("8", "64", piecewise_64, "16384", "PIECEWISE"),
             "tp2-switched": ("8", "64", piecewise_64, "16384", "PIECEWISE"),
             "tp1": ("4", "32", piecewise_32, "4096", "PIECEWISE"),
-            "pp2-tp2-ring": ("32", "192", tp4_ladder, "16384", "FULL_AND_PIECEWISE"),
-            "pp2-tp2-switched": ("32", "192", tp4_ladder, "16384", "FULL_AND_PIECEWISE"),
-            "pp2-tp3-switched": ("32", "192", tp4_ladder, "24576", "FULL_AND_PIECEWISE"),
-            "pp2-tp4-switched": ("32", "192", tp4_ladder, "32768", "FULL_AND_PIECEWISE"),
         }
         self.assertEqual(set(self.recipe["shapes"]), set(expected))
         for name, (streams, largest, ladder, threshold, mode) in expected.items():
@@ -544,9 +536,7 @@ class RecipeTest(unittest.TestCase):
                     "tp3-triangle": ("15456", "15360"), "tp3-switched": ("15456", "15360"),
                     "tp3-triangle-4k": ("4144", "4096"),
                     "tp2-direct": ("16448", "16384"), "tp2-switched": ("16448", "16384"),
-                    "tp1": ("4128", "4096"),
-                    "pp2-tp2-ring": ("16576", "16384"), "pp2-tp2-switched": ("16576", "16384"),
-                    "pp2-tp3-switched": ("24768", "24576"), "pp2-tp4-switched": ("32960", "32768")}
+                    "tp1": ("4128", "4096")}
         self.assertEqual(set(self.recipe["shapes"]), set(expected))
         for name, budget in expected.items():
             values = recipe.values(self.recipe, recipe.shape_entry(self.recipe, name))
@@ -999,38 +989,25 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         self.assertEqual(self._additional(tp1)["expert_offload"]["dspark_slots"], 96)
         self.assertEqual(self._additional(tp1)["dead_rows_tau"], 0.45)
 
-        pp2 = recipe.resolve(c82, "pp2-tp2-ring")
-        add_pp2 = self._additional(pp2)
-        self.assertEqual(add_pp2["scheduler"], {"idle_burst_coalesce_ms": 20, "idle_burst_quiet_ms": 0.4})
-        self.assertEqual(add_pp2["pipeline_parallel"], {"sparknet_p2p": True})
-        self.assertNotIn("dead_rows_tau", add_pp2)
+        # A release keeps its record of a pipeline shape; resolving it says why it cannot run.
+        with self.assertRaisesRegex(SystemExit, "pp2-tp2-ring runs pipeline stages"):
+            recipe.resolve(c82, "pp2-tp2-ring")
 
-    def test_pp_shape_or_overlay_strips_late_admission_unless_explicit(self):
-        c82 = load(self.CANDIDATE_82)
-        explicit_pp = json.loads(json.dumps(c82))
-        explicit_pp["shapes"]["pp2-tp2-ring"]["scheduler"] = {"late_admission_layer": 18}
-        resolved_pp = recipe.resolve(explicit_pp, "pp2-tp2-ring")
-        self.assertEqual(self._additional(resolved_pp)["scheduler"]["late_admission_layer"], 18)
-
-        tp4 = recipe.resolve(c82, "tp4-ring")
-        pp_overlay = recipe.overlay(
-            {"extends": {}, "set": {"pipeline_parallel_size": 2, "nodes": 4}},
-            tp4,
-        )
-        self.assertNotIn("late_admission_layer", self._additional(pp_overlay)["scheduler"])
-
-        pp_overlay_explicit = recipe.overlay(
-            {
-                "extends": {},
-                "set": {
-                    "pipeline_parallel_size": 2,
-                    "nodes": 4,
-                    "scheduler": {"late_admission_layer": 22},
-                },
-            },
-            tp4,
-        )
-        self.assertEqual(self._additional(pp_overlay_explicit)["scheduler"]["late_admission_layer"], 22)
+    def test_stabilization_controls_preserve_unrelated_settings(self):
+        base = recipe.resolve(load("releases/spark-ds41f-1221/cluster.json"), "tp4-ring")
+        overrides = {"l2_prefetch": {"max_tokens": 256}, "c1_dinkelbach": True,
+                     "direct_roce": False, "sp_prefill": {"moe_slice_tokens": 16384}}
+        expected = self._additional(base)
+        expected["l2_prefetch"]["max_tokens"] = 256
+        expected.update({k: v for k, v in overrides.items() if k != "l2_prefetch"})
+        arm = recipe.overlay({"extends": {}, "set": overrides}, base)
+        self.assertEqual(self._additional(arm), expected)
+        self.assertNotIn("max_tokens", self._additional(base)["l2_prefetch"])
+        arm = recipe.overlay({"extends": {}, "set": {"sp_prefill": {"uneven_full_heads": True}}}, base)
+        self.assertEqual(self._additional(arm)["sp_prefill"], {"uneven_full_heads": True})
+        for mode in ("one-step", "two-step", True):
+            arm = recipe.overlay({"extends": {}, "set": {"direct_roce": mode}}, base)
+            self.assertEqual(self._additional(arm)["direct_roce"], mode)
 
     def test_overlay_and_unset_update_additional_config_cleanly(self):
         c82 = load(self.CANDIDATE_82)
@@ -1041,7 +1018,7 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
                 "extends": {},
                 "set": {
                     "ced": {"replay_window": 256, "prefix_extend": True},
-                    "host": {"roce_aux_efficiency_cores": True, "display_carveout_weights": False},
+                    "host": {"display_carveout_weights": False},
                     "l2_prefetch": False,
                     "expert_offload": False,
                     "speculative": {"dead_rows_tau": 0.35},
@@ -1053,7 +1030,6 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         self.assertEqual(add_updated["ced"], {"replay_window": 256, "prefix_extend": True})
         self.assertEqual(add_updated["l2_prefetch"], {"enabled": False})
         self.assertNotIn("expert_offload", add_updated)
-        self.assertIs(add_updated["roce_aux_efficiency_cores"], True)
         self.assertIs(add_updated["display_carveout_weights"], False)
         self.assertEqual(add_updated["dead_rows_tau"], 0.35)
         self.assertNotIn("dead_rows_tau", json.loads(argument(updated, "--speculative-config")))
@@ -1133,6 +1109,14 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             {"l2_prefetch": {"enabled": 1}},
             {"l2_prefetch": {"wo_mb": 0}},
             {"l2_prefetch": {"grid": 0}},
+            {"l2_prefetch": {"max_tokens": 0}},
+            {"l2_prefetch": {"max_tokens": True}},
+            {"sp_prefill": {"moe_slice_tokens": -1}},
+            {"sp_prefill": {"bad_key": 16}},
+            {"sp_prefill": {"uneven_full_heads": 1}},
+            {"c1_dinkelbach": 1},
+            {"direct_roce": "no"},
+            {"direct_roce": 1},
             {"l2_prefetch": {"wo_bands": ""}},
             {"l2_prefetch": {"extra": 1}},
             {"expert_offload": True},
@@ -1144,8 +1128,6 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             {"expert_offload": {"half_life": 0}},
             {"expert_offload": {"cache_dir": ""}},
             {"expert_offload": {"extra": 1}},
-            {"pipeline_parallel": {"sparknet_p2p": 1}},
-            {"pipeline_parallel": {"extra": True}},
             {"sink": "bad"},
             {"sink": False},
             {"sink": {"unknown": 1}},
@@ -1167,7 +1149,6 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             {"sink": {"threshold": 70000, "low_threshold": 70000, "bos_cos_threshold": 0.7}},
             {"sink": {"threshold": 70000, "low_threshold": 80000, "bos_cos_threshold": 0.7}},
             {"host": {"display_carveout_weights": "0"}},
-            {"host": {"roce_aux_efficiency_cores": 1}},
             {"speculative": {"dead_rows_tau": -0.1}},
             {"speculative": {"dead_rows_tau": True}},
             {"environment": {"VLLM_DS41_CED_REPLAY_WINDOW": "256"}},
@@ -1181,7 +1162,7 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
                 recipe.overlay({"extends": {}, "set": bad_set}, base)
 
     def test_site_file_allows_and_validates_typed_ced(self):
-        settings = {"ced": {"replay_window": 256, "prefix_extend": True}}
+        settings = {"ced": {"replay_window": 256}}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "config").mkdir()
@@ -1190,15 +1171,15 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
 
         c82_tp4 = recipe.resolve(load(self.CANDIDATE_82), "tp4-ring")
         sited = recipe.with_site_settings(c82_tp4, settings)
-        self.assertEqual(sited["ced"], settings["ced"])
-        self.assertEqual(self._additional(sited)["ced"], settings["ced"])
+        self.assertEqual(sited["ced"]["replay_window"], 256)
+        self.assertEqual(self._additional(sited)["ced"]["replay_window"], 256)
         self.assertEqual(self._additional(sited)["dead_rows_tau"], 0.2)
 
         bad_sites = (
             {"ced": {"replay_window": "256"}},
             {"ced": {"replay_window": 64}},
             {"ced": {"replay_window": True}},
-            {"ced": {"prefix_extend": "true"}},
+            {"ced": {"prefix_extend": True}},  # every cluster extends a prefix
             {"ced": {"unknown": 1}},
             {"ced": {"replay_window": 256}, "environment": {"VLLM_DS41_CED_REPLAY_WINDOW": "256"}},
         )
@@ -1214,7 +1195,7 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         c82 = json.loads(json.dumps(load(self.CANDIDATE_82)))
         c82["sink"] = {"enabled": False}
 
-        for shape in ("tp4-ring", "tp3-triangle", "tp1", "pp2-tp2-ring"):
+        for shape in ("tp4-ring", "tp3-triangle", "tp1"):
             with self.subTest(shape=shape):
                 resolved = recipe.resolve(c82, shape)
                 raw_add = argument(resolved, "--additional-config")
@@ -1485,6 +1466,12 @@ class LiteRecipeTest(unittest.TestCase):
                 "gcouple_scale": True,
             },
         )
+
+        # "true" means the image's own divisor for sampled drafts; a number is passed as given.
+        for asked, rendered in ((True, True), (0.8, 0.8), (1.0, 1.0), (2.0, 2.0), (False, False)):
+            scaled = recipe.overlay({"extends": {}, "set": {"lite": {"gcouple_scale": asked}}}, enabled)
+            self.assertIs(type(self._additional(scaled)["lite"]["gcouple_scale"]), type(rendered))
+            self.assertEqual(self._additional(scaled)["lite"]["gcouple_scale"], rendered)
 
         # Speculative drafter quantization is configurable and stripped from --speculative-config.
         dq_off = recipe.overlay(

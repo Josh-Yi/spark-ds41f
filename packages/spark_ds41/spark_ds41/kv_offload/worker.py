@@ -34,7 +34,6 @@ from vllm.v1.kv_offload.base import (
 from spark_ds41.kv_offload.spec import (
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
-    DEFAULT_DEFER_STORES_DURING_EXPERT_IO,
     DEFAULT_READ_QD,
     DEFAULT_WRITE_QD,
     DS41_G0_BLOCK_BYTES,
@@ -60,6 +59,14 @@ DEFAULT_MAX_DEFERRED_STORE_BLOCKS = 128
 SEG_MODE_FULL = 0
 SEG_MODE_PACKED_2SEG = 1
 SEG_MODE_SCATTER_2SEG = 2
+
+
+def _begin_inflight_store_d2h() -> Any:
+    try:
+        from vllm.utils.inflight_d2h import begin_inflight_d2h
+    except ImportError:
+        return None
+    return begin_inflight_d2h()
 
 
 def extract_selected_gpu_block_ids(
@@ -770,6 +777,13 @@ class _NativeEngineAdapter:
         self.module.close(self.handle)
 
 
+def stream_handle(stream: Any) -> int:
+    """The handle to order a transfer after ``stream``. The default stream's own
+    handle is 0, which the engine reads as "nothing to wait for", so name it by
+    ``cudaStreamLegacy``."""
+    return int(stream.cuda_stream) or 1
+
+
 @dataclass(slots=True)
 class _ColdBlockEntry:
     gpu_block_id: int
@@ -817,7 +831,6 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
         read_qd: int = DEFAULT_READ_QD,
         write_qd: int = DEFAULT_WRITE_QD,
         verify_crc: bool = True,
-        defer_stores_during_expert_io: bool = DEFAULT_DEFER_STORES_DURING_EXPERT_IO,
         max_deferred_store_blocks: int = DEFAULT_MAX_DEFERRED_STORE_BLOCKS,
         selective_cold_stream_batch: int = 32,
         expert_io_busy_fn: Callable[[], bool] | None = None,
@@ -842,7 +855,6 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
         self._g0_base_ptr = int(first.tensor.data_ptr())
         self._g0_stride = self._payload_bytes
         self._is_cuda = getattr(self._device, "type", "cpu") == "cuda"
-        self._defer_stores_during_expert_io = bool(defer_stores_during_expert_io)
         self._max_deferred_store_blocks = max(0, int(max_deferred_store_blocks))
         self._selective_cold_stream_batch = max(1, int(selective_cold_stream_batch))
         self._has_custom_busy_fn = expert_io_busy_fn is not None
@@ -862,6 +874,8 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
         self._sub_to_public: dict[int, int] = {}
         self._ready_public_results: deque[TransferResult] = deque()
         self._internal_main_results: dict[int, TransferResult] = {}
+        self._inflight_store_d2h: dict[int, Any] = {}
+        self._draining_completions: bool = False
 
         # Selective session recall state (predicted empty in steady-state).
         self._index_only_blocks: dict[int, _ColdBlockEntry] = {}
@@ -978,7 +992,7 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
             return 0
         import torch
 
-        return int(torch.cuda.current_stream(self._device).cuda_stream)
+        return stream_handle(torch.cuda.current_stream(self._device))
 
     @property
     def num_deferred_stores(self) -> int:
@@ -986,8 +1000,7 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
 
     def _maybe_bind_native_expert_demand_flag(self) -> bool:
         if (
-            not self._defer_stores_during_expert_io
-            or self._has_custom_busy_fn
+            self._has_custom_busy_fn
             or not isinstance(self._engine, _NativeEngineAdapter)
         ):
             return self._native_demand_flag_wired or self._native_engram_flag_wired
@@ -1037,11 +1050,39 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
             )
         return nvme_spec, n_ops
 
+    def _register_store_d2h(self, public_job_id: int) -> Any:
+        if not self._is_cuda:
+            return None
+        handle = _begin_inflight_store_d2h()
+        if handle is None:
+            return None
+        jid = int(public_job_id)
+        old = self._inflight_store_d2h.pop(jid, None)
+        if old is not None:
+            old.mark_done()
+        self._inflight_store_d2h[jid] = handle
+        handle.set_done_check(lambda target=jid: self._poll_store_d2h_done(target))
+        return handle
+
+    def _finish_store_d2h(self, public_job_id: int) -> None:
+        handle = self._inflight_store_d2h.pop(int(public_job_id), None)
+        if handle is not None:
+            handle.mark_done()
+
+    def _poll_store_d2h_done(self, public_job_id: int) -> bool:
+        jid = int(public_job_id)
+        if jid not in self._inflight_store_d2h:
+            return True
+        if not self._closed:
+            self._drain_engine_completions()
+        return jid not in self._inflight_store_d2h
+
     def _route_polled_result(
         self, res: TransferResult, *, from_index_engine: bool
     ) -> None:
         jid = int(res.job_id)
         if jid >= 0:
+            self._finish_store_d2h(jid)
             self._ready_public_results.append(res)
             return
         pub_jid = self._sub_to_public.pop(jid, None)
@@ -1057,6 +1098,7 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
             idx_done = comp.index_sub_id is None or comp.index_result is not None
             if main_done and idx_done:
                 del self._composite_jobs[pub_jid]
+                self._finish_store_d2h(pub_jid)
                 ok = (
                     (comp.main_result is None or comp.main_result.success)
                     and (comp.index_result is None or comp.index_result.success)
@@ -1091,11 +1133,17 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
             self._internal_main_results[jid] = res
 
     def _drain_engine_completions(self) -> None:
-        for res in self._engine.poll_finished():
-            self._route_polled_result(res, from_index_engine=False)
-        if self._index_engine is not None:
-            for res in self._index_engine.poll_finished():
-                self._route_polled_result(res, from_index_engine=True)
+        if self._draining_completions:
+            return
+        self._draining_completions = True
+        try:
+            for res in self._engine.poll_finished():
+                self._route_polled_result(res, from_index_engine=False)
+            if self._index_engine is not None:
+                for res in self._index_engine.poll_finished():
+                    self._route_polled_result(res, from_index_engine=True)
+        finally:
+            self._draining_completions = False
 
     def _wait_internal_main_jobs(self, internal_jids: set[int]) -> list[TransferResult]:
         if not internal_jids:
@@ -1143,7 +1191,7 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
 
         if is_store:
             self._prepare_blocks_for_full_overwrite(device_ptrs.ptrs, group_ids)
-            if self._index_engine is None or n_ops == 0:
+            if n_ops == 0:
                 return self._engine.submit(
                     job_id=job_id,
                     is_store=True,
@@ -1155,14 +1203,59 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
                     expedited=False,
                     cuda_event_handle=stream_handle,
                 )
-            g0_indices = (
-                list(range(n_ops))
-                if group_ids is None
-                else [i for i in range(n_ops) if int(group_ids[i]) == 0]
-            )
-            if not g0_indices:
-                return self._engine.submit(
-                    job_id=job_id,
+            self._register_store_d2h(job_id)
+            try:
+                if self._index_engine is None:
+                    ok = self._engine.submit(
+                        job_id=job_id,
+                        is_store=True,
+                        ptrs=device_ptrs.ptrs,
+                        sizes=device_ptrs.sizes,
+                        slot_ids=checked_spec.slot_ids,
+                        generations=checked_spec.generations,
+                        key_hashes=checked_spec.key_hashes,
+                        expedited=False,
+                        cuda_event_handle=stream_handle,
+                    )
+                    if not ok:
+                        self._finish_store_d2h(job_id)
+                    return ok
+                g0_indices = (
+                    list(range(n_ops))
+                    if group_ids is None
+                    else [i for i in range(n_ops) if int(group_ids[i]) == 0]
+                )
+                if not g0_indices:
+                    ok = self._engine.submit(
+                        job_id=job_id,
+                        is_store=True,
+                        ptrs=device_ptrs.ptrs,
+                        sizes=device_ptrs.sizes,
+                        slot_ids=checked_spec.slot_ids,
+                        generations=checked_spec.generations,
+                        key_hashes=checked_spec.key_hashes,
+                        expedited=False,
+                        cuda_event_handle=stream_handle,
+                    )
+                    if not ok:
+                        self._finish_store_d2h(job_id)
+                    return ok
+
+                sub_main = self._alloc_internal_jid()
+                sub_idx = self._alloc_internal_jid()
+                comp = _CompositeTransfer(
+                    public_job_id=int(job_id),
+                    main_sub_id=sub_main,
+                    index_sub_id=sub_idx,
+                    count_index_bytes=False,
+                    start_time=time.perf_counter(),
+                )
+                self._composite_jobs[int(job_id)] = comp
+                self._sub_to_public[sub_main] = int(job_id)
+                self._sub_to_public[sub_idx] = int(job_id)
+
+                ok_main = self._engine.submit(
+                    job_id=sub_main,
                     is_store=True,
                     ptrs=device_ptrs.ptrs,
                     sizes=device_ptrs.sizes,
@@ -1172,61 +1265,48 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
                     expedited=False,
                     cuda_event_handle=stream_handle,
                 )
-
-            sub_main = self._alloc_internal_jid()
-            sub_idx = self._alloc_internal_jid()
-            comp = _CompositeTransfer(
-                public_job_id=int(job_id),
-                main_sub_id=sub_main,
-                index_sub_id=sub_idx,
-                count_index_bytes=False,
-                start_time=time.perf_counter(),
-            )
-            self._composite_jobs[int(job_id)] = comp
-            self._sub_to_public[sub_main] = int(job_id)
-            self._sub_to_public[sub_idx] = int(job_id)
-
-            ok_main = self._engine.submit(
-                job_id=sub_main,
-                is_store=True,
-                ptrs=device_ptrs.ptrs,
-                sizes=device_ptrs.sizes,
-                slot_ids=checked_spec.slot_ids,
-                generations=checked_spec.generations,
-                key_hashes=checked_spec.key_hashes,
-                expedited=False,
-                cuda_event_handle=stream_handle,
-            )
-            idx_ptrs = array.array("Q", (int(device_ptrs.ptrs[i]) for i in g0_indices))
-            idx_sizes = array.array(
-                "Q", (int(device_ptrs.sizes[i]) for i in g0_indices)
-            )
-            idx_slots = array.array(
-                "i", (int(checked_spec.slot_ids[i]) for i in g0_indices)
-            )
-            idx_gens = array.array(
-                "Q", (int(checked_spec.generations[i]) for i in g0_indices)
-            )
-            idx_hashes = array.array(
-                "Q", (int(checked_spec.key_hashes[i]) for i in g0_indices)
-            )
-            ok_idx = self._index_engine.submit(
-                job_id=sub_idx,
-                is_store=True,
-                ptrs=idx_ptrs,
-                sizes=idx_sizes,
-                slot_ids=idx_slots,
-                generations=idx_gens,
-                key_hashes=idx_hashes,
-                expedited=False,
-                cuda_event_handle=stream_handle,
-                seg_mode=SEG_MODE_PACKED_2SEG,
-                seg0_off=DS41_G0_INDEX_SEG0_OFF,
-                seg0_len=DS41_G0_INDEX_SEG0_LEN,
-                seg1_off=DS41_G0_INDEX_SEG1_OFF,
-                seg1_len=DS41_G0_INDEX_SEG1_LEN,
-            )
-            return ok_main and ok_idx
+                idx_ptrs = array.array("Q", (int(device_ptrs.ptrs[i]) for i in g0_indices))
+                idx_sizes = array.array(
+                    "Q", (int(device_ptrs.sizes[i]) for i in g0_indices)
+                )
+                idx_slots = array.array(
+                    "i", (int(checked_spec.slot_ids[i]) for i in g0_indices)
+                )
+                idx_gens = array.array(
+                    "Q", (int(checked_spec.generations[i]) for i in g0_indices)
+                )
+                idx_hashes = array.array(
+                    "Q", (int(checked_spec.key_hashes[i]) for i in g0_indices)
+                )
+                ok_idx = self._index_engine.submit(
+                    job_id=sub_idx,
+                    is_store=True,
+                    ptrs=idx_ptrs,
+                    sizes=idx_sizes,
+                    slot_ids=idx_slots,
+                    generations=idx_gens,
+                    key_hashes=idx_hashes,
+                    expedited=False,
+                    cuda_event_handle=stream_handle,
+                    seg_mode=SEG_MODE_PACKED_2SEG,
+                    seg0_off=DS41_G0_INDEX_SEG0_OFF,
+                    seg0_len=DS41_G0_INDEX_SEG0_LEN,
+                    seg1_off=DS41_G0_INDEX_SEG1_OFF,
+                    seg1_len=DS41_G0_INDEX_SEG1_LEN,
+                )
+                if not ok_main:
+                    self._sub_to_public.pop(sub_main, None)
+                    comp.main_sub_id = None
+                if not ok_idx:
+                    self._sub_to_public.pop(sub_idx, None)
+                    comp.index_sub_id = None
+                if not ok_main and not ok_idx:
+                    self._composite_jobs.pop(int(job_id), None)
+                    self._finish_store_d2h(job_id)
+                return ok_main and ok_idx
+            except BaseException:
+                self._finish_store_d2h(job_id)
+                raise
 
         if not (checked_spec.selective_recall and self._index_engine is not None):
             self._prepare_blocks_for_full_overwrite(device_ptrs.ptrs, group_ids)
@@ -1587,12 +1667,11 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
     ) -> bool:
         checked_spec, n_ops = self._check_transfer_args(device_ptrs, nvme_spec)
         stream_handle = self._current_cuda_stream_handle() if n_ops > 0 else 0
-        if is_store and self._defer_stores_during_expert_io:
+        if is_store:
             self._maybe_bind_native_expert_demand_flag()
         if (
             is_store
             and not expedited
-            and self._defer_stores_during_expert_io
             and not (self._native_demand_flag_wired or self._native_engram_flag_wired)
             and self._max_deferred_store_blocks > 0
             and self._expert_io_busy_fn()
@@ -1682,6 +1761,9 @@ class SparkNVMeOffloadingWorker(OffloadingWorker):
             self._inflight_cold_jobs.clear()
             self._inflight_cold_job_reqs.clear()
             self._inflight_cold_blocks.clear()
+            for handle in self._inflight_store_d2h.values():
+                handle.mark_done()
+            self._inflight_store_d2h.clear()
             self._engine.close()
             if self._index_engine is not None:
                 self._index_engine.close()

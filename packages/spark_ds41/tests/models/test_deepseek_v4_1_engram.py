@@ -952,13 +952,18 @@ def test_disk_engram_model_allocates_hash_buffer_from_declared_caps(monkeypatch)
         quant_config=SimpleNamespace(get_name=lambda: "deepseek_v41_fp8"),
         parallel_config=SimpleNamespace(use_ubatching=False, tensor_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=13),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0),
         lora_config=None,
         speculative_config=None,
     )
     monkeypatch.setattr(
-        model_module,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False),
+        model_module, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity()
+    )
+    monkeypatch.setattr(
+        model_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        model_module.kernels, "rms_norm", lambda *args, **kwargs: nn.Identity()
     )
     class _StubLayer(model_module.DeepseekV4DecoderLayer):
         def __init__(self):
@@ -1688,3 +1693,249 @@ def test_device_engram_prepare_inputs_populates_lookback_without_disk_models(
     assert out["ok"] is None
     assert len(gathered) == 1
     assert state.lookback_token_ids[0].tolist() == [11, 22, 33]
+
+
+@pytest.mark.parametrize(
+    "offload,timeout,expected", [(False, 30, 30), (True, 30, 60), (True, 90, 90)]
+)
+def test_disk_rows_timeout_with_expert_offload(monkeypatch, offload, timeout, expected):
+    from spark_ds41 import cluster_features
+
+    class ReaderStarted(Exception):
+        pass
+
+    def capture_reader(**kwargs):
+        assert kwargs["rows_timeout_s"] == expected
+        assert kwargs["ids_timeout_s"] == engram_module.ENGRAM_IDS_TIMEOUT_S
+        raise ReaderStarted
+
+    monkeypatch.setattr(engram_module, "EngramDiskRows", capture_reader)
+    monkeypatch.setattr(engram_module, "ENGRAM_ROWS_TIMEOUT_S", timeout)
+    monkeypatch.setattr(
+        cluster_features, "get_expert_offload_config",
+        lambda: SimpleNamespace(enabled=offload),
+    )
+    embedding = SimpleNamespace(
+        table_memory="disk", disk_rows=None, table_rows=8,
+        _disk_sources=[("weight", 0, False), ("scale", 0, True)],
+        caps=SimpleNamespace(device=torch.device("cpu")), _disk_shard=lambda: {},
+    )
+    with pytest.raises(ReaderStarted):
+        ParallelEngramEmbedding.open_disk_rows(embedding)
+
+
+def test_row_cache_is_the_largest_that_fits():
+    def rows(headroom_gib):
+        return engram_module._fitting_row_cache_rows(headroom_gib, tables=2)
+
+    # 546.5 bytes a row over the model's two tables: 4,194,304 rows are 2.13 GiB.
+    assert rows(8.0) == rows(2.14) == 4_194_304
+    assert rows(2.13) == rows(1.07) == 2_097_152
+    assert rows(1.06) == rows(0.54) == 1_048_576
+    assert rows(0.5) == 524_288
+    # The size every rank had before, whatever is left.
+    assert rows(0.2) == rows(0.0) == rows(-6.0) == 262_144
+
+
+@pytest.fixture
+def row_cache_memory(monkeypatch):
+    """Set the KV cache size, what the loader holds and the MemAvailable readings, one a
+    call."""
+    from spark_ds41.direct_io import direct_loader
+    from spark_ds41.tilelang import prepare
+
+    def set_memory(kv_gib, *readings, held_gib=0.0, expert_offload=False):
+        engram_module._auto_row_cache_rows.cache_clear()
+        monkeypatch.setattr(
+            direct_loader, "held_sponge_bytes", lambda: int(held_gib * 2**30)
+        )
+        left = list(readings)
+        monkeypatch.setattr(prepare, "available_memory_gib", lambda: left.pop(0))
+        config = SimpleNamespace(
+            additional_config={"expert_offload": {"slots": 108}} if expert_offload else {},
+            cache_config=SimpleNamespace(
+                kv_cache_memory_bytes=None if kv_gib is None else int(kv_gib * 2**30)
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(engram_layer_ids=[1, 14])
+            ),
+        )
+        monkeypatch.setattr(
+            "vllm.config.get_current_vllm_config_or_none", lambda: config
+        )
+
+    monkeypatch.setattr(engram_module, "ENGRAM_ROW_CACHE_ROWS", 262_144)
+    yield set_memory
+    engram_module._auto_row_cache_rows.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "kv_gib, available_gib, held_gib, expected",
+    [
+        (16.5, 34.3, 5.9, 4_194_304),  # TP4
+        (16.5, 30.0, 5.9, 1_048_576),  # a TP4 node with 4 GiB less to spare
+        (16.5, 34.3, 0.0, 262_144),
+        (3.75, 19.3, 0.6, 262_144),  # TP3
+        (3.0, 15.0, 0.0, 262_144),  # TP2
+        (1.5, 10.5, 0.0, 262_144),  # TP1
+        (None, 39.0, 5.9, 262_144),  # a KV cache sized later, from what is left
+        (3.75, None, 0.6, 262_144),
+    ],
+)
+def test_row_cache_leaves_room_for_the_rest_of_the_boot(
+    row_cache_memory, kv_gib, available_gib, held_gib, expected
+):
+    row_cache_memory(kv_gib, available_gib, held_gib=held_gib)
+    assert engram_module._engram_row_cache_rows() == expected
+
+
+def test_both_tables_get_the_size_the_first_one_chose(row_cache_memory):
+    row_cache_memory(16.5, 39.0, 20.0)
+    assert engram_module._engram_row_cache_rows() == 4_194_304
+    assert engram_module._engram_row_cache_rows() == 4_194_304
+
+
+def test_expert_offload_shapes_keep_default_row_cache_before_slot_pool_allocates(
+    row_cache_memory,
+):
+    # On TP1/TP2, MemAvailable reads ~102 GiB when Layer 1 opens before
+    # GlobalExpertSlotPool allocates its GPU expert slots.
+    row_cache_memory(1.5, 102.2, held_gib=0.0, expert_offload=True)
+    assert engram_module._engram_row_cache_rows() == 262_144
+
+
+@pytest.mark.parametrize("rows", [0, 65_536, 8_388_608])
+def test_a_set_row_cache_size_is_used_as_is(row_cache_memory, monkeypatch, rows):
+    row_cache_memory(16.5, 39.0)
+    monkeypatch.setattr(engram_module, "ENGRAM_ROW_CACHE_ROWS", rows)
+    assert engram_module._engram_row_cache_rows() == rows
+
+
+def _make_engram_sync_fixture(
+    monkeypatch,
+    *,
+    table_memory: str,
+    events: list[tuple[str, object]],
+    open_exc: BaseException | None = None,
+    peer_outcomes: list[str | None] | None = None,
+):
+    import torch.distributed as dist
+    import vllm.distributed as vllm_dist
+
+    cpu_group = object()
+    monkeypatch.setattr(engram_module, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        engram_module, "get_tensor_model_parallel_world_size", lambda: 4
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        vllm_dist,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=4, cpu_group=cpu_group),
+    )
+
+    def fake_all_gather_object(out_list, obj, group=None):
+        assert group is cpu_group
+        events.append(("sync", obj))
+        if peer_outcomes is not None:
+            for idx, val in enumerate(peer_outcomes):
+                out_list[idx] = val
+        else:
+            out_list[0] = obj
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_object)
+
+    engram = Engram.__new__(Engram)
+    nn.Module.__init__(engram)
+    engram.norm_weights = torch.zeros(4, dtype=torch.float32)
+    engram.q_weight = torch.ones((1, 4), dtype=torch.float32)
+    engram.k_weight = torch.ones((1, 4), dtype=torch.float32)
+    engram.prefill_sp_min_rows = 1
+
+    def open_disk_rows():
+        events.append(("open_disk_rows", table_memory))
+        if open_exc is not None:
+            raise open_exc
+
+    engram.embed_tokens = SimpleNamespace(
+        table_memory=table_memory,
+        caps=SimpleNamespace(max_tokens=16),
+        open_disk_rows=open_disk_rows,
+    )
+
+    wkv = engram_module._PaddedColumnParallelLinear.__new__(
+        engram_module._PaddedColumnParallelLinear
+    )
+    nn.Module.__init__(wkv)
+    wkv.gather_sp_shards = lambda: events.append(("gather_sp_shards", None))
+    engram.wkv = wkv
+    return engram
+
+
+def test_process_weights_after_loading_syncs_tp_between_disk_open_and_gather(
+    monkeypatch,
+):
+    """Disk Engram setup must align TP ranks over Gloo after ``open_disk_rows``
+    before ``gather_sp_shards`` enters RDMA collectives."""
+    events: list[tuple[str, object]] = []
+    engram = _make_engram_sync_fixture(
+        monkeypatch, table_memory="disk", events=events
+    )
+
+    engram.process_weights_after_loading()
+    assert events == [
+        ("open_disk_rows", "disk"),
+        ("sync", None),
+        ("gather_sp_shards", None),
+    ]
+
+
+def test_process_weights_after_loading_propagates_disk_open_error_to_peers(
+    monkeypatch,
+):
+    """Failures inside ``open_disk_rows`` must be exchanged on Gloo so peers
+    fail fast instead of blocking indefinitely before ``gather_sp_shards``."""
+    local_events: list[tuple[str, object]] = []
+    failing = _make_engram_sync_fixture(
+        monkeypatch,
+        table_memory="disk",
+        events=local_events,
+        open_exc=OSError("disk full"),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        failing.process_weights_after_loading()
+    assert local_events == [
+        ("open_disk_rows", "disk"),
+        ("sync", "OSError: disk full"),
+    ]
+
+    peer_events: list[tuple[str, object]] = []
+    peer = _make_engram_sync_fixture(
+        monkeypatch,
+        table_memory="disk",
+        events=peer_events,
+        peer_outcomes=[None, None, "OSError: disk full", None],
+    )
+    with pytest.raises(RuntimeError, match="rank 2: OSError: disk full"):
+        peer.process_weights_after_loading()
+    assert peer_events == [
+        ("open_disk_rows", "disk"),
+        ("sync", None),
+    ]
+
+
+def test_process_weights_after_loading_skips_disk_sync_for_device_engram(
+    monkeypatch,
+):
+    """In-memory Engram tables do not pack on disk and must skip the disk-open
+    CPU barrier."""
+    events: list[tuple[str, object]] = []
+    engram = _make_engram_sync_fixture(
+        monkeypatch, table_memory="device", events=events
+    )
+
+    engram.process_weights_after_loading()
+    assert events == [
+        ("open_disk_rows", "device"),
+        ("gather_sp_shards", None),
+    ]

@@ -226,6 +226,17 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertIn("setsid -f", run.calls[order[-1]][1])
 
+    def test_a_sync_whose_connection_is_lost_is_not_started_again(self):
+        def answer(host, script):
+            if "cluster sync --apply" in script:
+                return None
+            return 0, state_output() if "@@section hold" in script else "4" * 40
+        ssh, run = fake_ssh(answer)
+        with self.assertRaises(candidate.RemoteError):
+            quiet(self.queue, ssh, True)
+        self.assertEqual(run.scripts().count("cluster sync --apply"), 1)
+        self.assertNotIn("queue add", run.scripts())
+
     def test_idle_apply_refuses_dry_run_problems(self):
         def answer(host, script):
             if "@@section hold" in script:
@@ -324,6 +335,44 @@ class GateTest(unittest.TestCase):
         self.assertTrue(failures)
         self.assertIn("reference 5c22ce41  long bce6092e", "\n".join(lines))
 
+    def test_missing_either_gate_mode_or_failed_burst_invariance_fails(self):
+        both = self.files("candidate-54-tp4")
+        only_logprob = {k: v for k, v in both.items() if k.startswith("determinism-")}
+        _, fail_no_text = candidate.gate_report(only_logprob)
+        self.assertTrue(any("missing --no-logprobs text determinism run" in f for f in fail_no_text), fail_no_text)
+
+        only_text = {k: v for k, v in both.items() if k.startswith("greedy-")}
+        _, fail_no_lp = candidate.gate_report(only_text)
+        self.assertTrue(any("missing log-probability determinism run" in f for f in fail_no_lp), fail_no_lp)
+
+        with_good_inv = dict(
+            both,
+            **{"invariance-candidate-54.jsonl": json.dumps({
+                "summary": "temperature-0 batch invariance",
+                "identical": True,
+                "solo_mismatches": 0,
+                "batch_mismatches": 0,
+                "truncated_count": 0,
+                "total_batch_compared": 1120,
+            })},
+        )
+        _, fail_good = candidate.gate_report(with_good_inv)
+        self.assertEqual(fail_good, [])
+
+        with_bad_inv = dict(
+            both,
+            **{"invariance-candidate-54.jsonl": json.dumps({
+                "summary": "temperature-0 batch invariance",
+                "identical": False,
+                "solo_mismatches": 0,
+                "batch_mismatches": 1,
+                "truncated_count": 0,
+                "total_batch_compared": 1120,
+            })},
+        )
+        _, fail_bad = candidate.gate_report(with_bad_inv)
+        self.assertTrue(any("burst invariance failed" in f for f in fail_bad), fail_bad)
+
     def test_remote_files_round_trip(self):
         files = self.files("candidate-55-978r2")
         out = "\n".join(f"@@file {name}\n{text}\n@@eof" for name, text in files.items())
@@ -348,6 +397,19 @@ class VerdictsTest(unittest.TestCase):
         self.assertIn("started", segments[0].lines[0])
         self.assertTrue(segments[0].lines[-1].endswith(f"QUEUE job {self.screen} done"))
         self.assertNotIn("candidate-51-candidate-tp4.json started", "\n".join(segments[0].lines))
+
+    def test_verdict_status_propagates_missing_and_worse_results(self):
+        args = argparse.Namespace(testbed="tp4-switched", reference=self.screen)
+        entry = candidate.Entry("done", self.screen, self.spec)
+        for verdict, expected in [("same", 0), ("better", 0), ("worse", 1), ("", 1)]:
+            lines = ["verdicts: base -> candidate",
+                     f"c16: output tok/s  -1.11%  0.23%  +0.17%  -  0.40%  {verdict}",
+                     "", "suite screen (abc)"] if verdict else []
+            segment = argparse.Namespace(log="log", start=1, end=4, lines=lines)
+            with unittest.mock.patch.object(candidate, "resolve_entries", return_value=[entry]), \
+                    unittest.mock.patch.object(candidate, "read_segments", return_value=[segment]):
+                code, out = quiet(candidate.command_verdicts, args, ssh=object())
+            self.assertEqual(code, expected, out)
 
     def test_verdict_block_ends_at_the_blank_line(self):
         lines = candidate.cut_segments(self.text, self.screen)[0].lines

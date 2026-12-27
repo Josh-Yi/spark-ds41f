@@ -4,6 +4,7 @@
 layer (``tilelang/attention.py``) runs the indexer and sparse MLA kernels."""
 
 import contextlib
+import os
 from typing import cast
 
 import regex as re
@@ -21,7 +22,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
     model_parallel_is_initialized,
-    tensor_model_parallel_all_gather,
 )
 import vllm.envs as envs
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -40,6 +40,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from spark_ds41.direct_io.weight_transfer import copy_weight
 from spark_ds41.model import ced, kernels, l2_prefetch, sp_prefill
 from spark_ds41.model.compressor import DeepseekCompressor
+from spark_ds41.model.placement import full_head_groups_supported
 from spark_ds41.model.quant_config import Block32FP8LinearMethod
 from spark_ds41.model.sparse_mla import (
     SLOT_DTYPE,
@@ -47,6 +48,7 @@ from spark_ds41.model.sparse_mla import (
     DeepseekV41Metadata,
     tilelang_builder_kernels,
 )
+from spark_ds41.scheduler.draft_depth import TRAINED_BLOCK
 from spark_ds41.tilelang import prepare
 from spark_ds41.tilelang.gemm import DECODE_ROWS
 from spark_ds41.tilelang.indexer import CANDIDATE_BLOCKS
@@ -55,6 +57,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import aux_stream
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.workspace import (
+    current_preallocated_workspace,
     current_workspace_manager,
     is_workspace_manager_initialized,
     retain_cuda_graph_capture_resource,
@@ -547,6 +550,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         self.n_local_groups = hf.o_groups // tp
         self.n_groups, self.o_lora_rank = hf.o_groups, hf.o_lora_rank
         self.q_lora_rank, self.window_size = hf.q_lora_rank, hf.sliding_window
+        self._uneven_full_heads = sp_prefill.uneven_full_heads(vllm_config)
         spec = vllm_config.speculative_config
         self.is_draft = (
             self.layer_id >= hf.num_hidden_layers
@@ -570,6 +574,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self.swa_width = get_dspark_swa_index_width(
                 self.window_size, spec.num_speculative_tokens
             )
+        # 0 when a step never drafts more: the window kernel is then the plain one.
+        self._draft_block = 0
+        if (
+            self.is_draft
+            and spec.num_speculative_tokens > TRAINED_BLOCK
+            and os.environ.get("VLLM_DS41_TRAINED_DRAFT_BLOCK", "1") != "0"
+        ):
+            anchor_first = getattr(
+                spec.draft_model_config.hf_config, "sample_from_anchor", True
+            )
+            self._draft_block = TRAINED_BLOCK + (not anchor_first)
         self.capacity = vllm_config.scheduler_config.max_num_batched_tokens
         self.max_model_len = vllm_config.model_config.max_model_len
         self.compress_ratio = (
@@ -904,17 +919,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
     def _sp_full_heads_count(self) -> int:
         """Full head count for complete-query local SP prefill, or 0 when disabled.
 
-        Enabled on even-sharded encoder layers at TP>=4 where ``fused_wqa_wkv`` is
-        replicated (and any compressor projects SP rows locally). TP2/TP3 and
-        padded or permuted shapes keep sharded-head SP.
+        Enabled on encoder layers where ``fused_wqa_wkv`` is replicated (and any
+        compressor projects SP rows locally) and every rank holds heads: always when
+        they are split evenly, and with ``sp_prefill.uneven_full_heads`` when the last
+        rank holds fewer (TP3: 24, 24, 16). The count leaves out padded heads. Expert
+        offload at TP2, and TP5 to TP7, where a rank holds none, keep sharded-head SP.
         """
         fused = getattr(self, "fused_wqa_wkv", None)
         if fused is None or not hasattr(self, "config"):
             return 0
         hf = getattr(getattr(self.config, "model_config", None), "hf_config", None)
-        total_heads = getattr(self, "n_heads", getattr(hf, "num_attention_heads", 0))
-        orig_heads = getattr(hf, "original_num_attention_heads", total_heads)
-        if total_heads <= 0 or orig_heads != total_heads:
+        padded_heads = getattr(self, "n_heads", getattr(hf, "num_attention_heads", 0))
+        total_heads = getattr(hf, "original_num_attention_heads", padded_heads)
+        if total_heads <= 0:
             return 0
         if not (
             getattr(fused, "tp_size", 1) == 1
@@ -930,10 +947,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if not isinstance(wq_w, torch.Tensor) or wq_w.dtype != torch.float8_e4m3fn:
             return 0
         rank_groups = self._sp_wo_rank_groups()
-        world = len(rank_groups)
-        if world < 4 or len(set(rank_groups)) != 1 or rank_groups[0] <= 0:
+        if not full_head_groups_supported(
+            rank_groups, uneven=getattr(self, "_uneven_full_heads", False)
+        ):
             return 0
-        if self.n_local_heads <= 0 or self.n_local_heads * world != total_heads:
+        heads_per_group, rest = divmod(total_heads, sum(rank_groups))
+        rank = get_tensor_model_parallel_rank()
+        if rest or self.n_local_heads != rank_groups[rank] * heads_per_group:
             return 0
         if (
             getattr(self, "layer_id", -1) >= 0
@@ -983,7 +1003,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 m_tiles_per_cta=1,
             )
 
+            rank_groups = self._sp_wo_rank_groups()
+            heads_by_rank = tuple(
+                groups * (sp_heads // sum(rank_groups)) for groups in rank_groups
+            )
+            q_rows_by_rank = tuple(heads * self.head_dim for heads in heads_by_rank)
+
             def bind_sp_full_heads() -> None:
+                from spark_ds41.tilelang.wo import gather_rank_rows
+
                 w = self.wq_b.weight
                 if getattr(self.wq_b, "tilelang_weight_packed", False):
                     w = unpack_weight_tiles(
@@ -998,15 +1026,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     and model_parallel_is_initialized()
                 ):
                     torch.distributed.barrier(group=get_tp_group().cpu_group)
-                self._sp_wq_b_weight = tensor_model_parallel_all_gather(
-                    w.contiguous(), dim=0
-                ).contiguous()
-                self._sp_wq_b_sf = tensor_model_parallel_all_gather(
-                    sf.contiguous(), dim=0
-                ).contiguous()
-                self._sp_attn_sink = tensor_model_parallel_all_gather(
-                    self.attn_sink.detach().contiguous(), dim=0
-                ).contiguous()
+                self._sp_wq_b_weight = gather_rank_rows(w, q_rows_by_rank)
+                self._sp_wq_b_sf = gather_rank_rows(
+                    sf, tuple(rows // 32 for rows in q_rows_by_rank)
+                )
+                self._sp_attn_sink = gather_rank_rows(
+                    self.attn_sink.detach(), heads_by_rank
+                )
                 self._sp_wq_b_gemm = prepare.launch(sp_q_call)
                 self._sp_wq_b_gemm_small = prepare.launch(sp_q_small_call)
                 if getattr(self, "layer_id", -1) in (0, 2, 19):
@@ -1084,7 +1110,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         )
                     )
                 else:
-                    calls.append(prepare.call(tl_metadata.chunk_kernel, *args, pad))
+                    calls.append(
+                        prepare.call(
+                            tl_metadata.chunk_kernel,
+                            *args,
+                            pad,
+                            getattr(self, "_draft_block", 0),
+                        )
+                    )
         if self.indexer is not None and not self.is_draft and not self.is_ced_decoder:
             calls.append(prepare.call(tl_metadata.mask_lengths_kernel))
         # forward_mqa: the page tables of the index chunks, full or short.
@@ -2076,11 +2109,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if wait_front is not None:
             wait_front()
         engram_pf = sp_prefill.pop_engram_prefetch()
+        side = None
         if engram_pf is not None:
-            engram_pf(
-                torch.cuda.current_stream(device),
-                sp_prefill._side_stream(device),
-            )
+            side = sp_prefill._side_stream(device)
+            engram_pf(torch.cuda.current_stream(device), side)
         write_swa_records(
             swa_records,
             self.swa_cache_layer.kv_cache,
@@ -2108,9 +2140,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         )
         del q, index_query
         then = lambda: l2_prefetch.issue(self._l2pf_ffn, num_tokens)
-        return self._wo_projection_weights.project_sp_full_heads(
+        output = self._wo_projection_weights.project_sp_full_heads(
             output, sp_rows, then=then
         )
+        if side is not None:
+            # A long prompt's early Engram rows are staged in the exchange arena,
+            # where the MoE output goes next. The sharded paths join the side
+            # stream in their WO exchange; this path has none.
+            torch.cuda.current_stream(device).wait_stream(side)
+        return output
 
     def _forward(self, positions, hidden_states):
         if not self._ready:
@@ -4538,7 +4576,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             swa.request_positions,
         )
         if main is None:
-            tl_metadata.chunk(*common, offset, rows, is_padding=is_padding, **window)
+            tl_metadata.chunk(
+                *common,
+                offset,
+                rows,
+                is_padding=is_padding,
+                draft_block=getattr(self, "_draft_block", 0),
+                **window,
+            )
         else:
             # The window metadata and the main page table in one launch.
             tl_metadata.decode_metadata(
@@ -4565,6 +4610,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self, "_attn_shard_rank", get_tensor_model_parallel_rank()
         )
         padded_groups = self.n_groups // tp_size
+        from spark_ds41.model.placement import last_shard_is_empty
+
+        self._some_rank_has_no_heads = (
+            tp_size > 1 and last_shard_is_empty(orig_groups, padded_groups, tp_size)
+        )
         real_groups = max(
             0, min(orig_groups - shard_rank * padded_groups, padded_groups)
         )
@@ -4754,16 +4804,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 v = torch.empty((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
                 s = torch.empty((rows, heads, d // 32), dtype=torch.uint8, device=dev)
             return (v, s)
-        wo = getattr(self, "_wo_projection_weights", None)
-        if getattr(wo, "accepts_mxfp8", False) and q.shape[1] > 0:
-            rows, heads, d = q.shape
-            if zeros:
-                v = torch.zeros((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
-                s = torch.full((rows, heads, d // 32), 127, dtype=torch.uint8, device=dev)
-            else:
-                v = torch.empty((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
-                s = torch.empty((rows, heads, d // 32), dtype=torch.uint8, device=dev)
-            return _Mxfp8AttnOut(v, s)
         return (
             torch.zeros(q.shape, dtype=q.dtype, device=dev)
             if zeros
@@ -4819,19 +4859,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             and rows > 0
             and get_tensor_model_parallel_world_size() > 1
             and self._wo_projection_weights.a.columns > 0
+            and not getattr(self, "_some_rank_has_no_heads", False)
         ):
             from spark_ds41.tilelang import roce_direct
 
             if (
                 roce_direct.is_direct_roce_allowed()
                 and rows <= roce_direct.DIRECT_ROCE_MAX_ROWS
-                and rows <= self._wo_projection_weights.b.tilelang_decode_rows
             ):
-                comm, handle = roce_direct.prepare_direct_roce(rows * hidden * 2)
+                comm, handle = roce_direct.prepare_direct_roce(
+                    rows,
+                    hidden,
+                    one_step=rows
+                    <= self._wo_projection_weights.b.tilelang_decode_rows,
+                )
                 if handle is not None:
                     self._wo_projection_weights(o, None, direct_roce=handle)
                     l2_prefetch.issue(self._l2pf_ffn, rows)
-                    return roce_direct.DirectRocePending(
+                    return roce_direct.DirectRocePending.staged(
                         handle=handle,
                         rows=rows,
                         hidden=hidden,

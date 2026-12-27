@@ -24,10 +24,8 @@ from spark_ds41.model import vl_model
 
 def test_prefill_layer_segments_config_defaults_and_valid_parsing():
     default_cfg = cluster_features.PrefillLayerSegmentsConfig()
-    assert default_cfg.enabled is False
     assert default_cfg.min_tokens == 4096
-    assert default_cfg.boundaries == (2, 8, 14, 20)
-    assert default_cfg.max_interleave_steps == 4
+    assert default_cfg.boundaries == (2, 5, 8, 11, 14, 17, 20)
 
     assert cluster_features.get_prefill_layer_segments_config(
         SimpleNamespace(additional_config={})
@@ -49,20 +47,18 @@ def test_prefill_layer_segments_config_defaults_and_valid_parsing():
                         "enabled": True,
                         "min_tokens": 2048,
                         "boundaries": [2, 8, 14, 20],
-                        "max_interleave_steps": 6,
+                        "max_interleave_steps": 1,
                     }
                 }
             }
         )
     )
     assert custom == cluster_features.PrefillLayerSegmentsConfig(
-        enabled=True,
         min_tokens=2048,
         boundaries=(2, 8, 14, 20),
-        max_interleave_steps=6,
     )
     with pytest.raises(AttributeError):
-        custom.enabled = False  # type: ignore[misc]
+        custom.min_tokens = 1  # type: ignore[misc]
 
 
 @pytest.mark.parametrize(
@@ -72,8 +68,6 @@ def test_prefill_layer_segments_config_defaults_and_valid_parsing():
         {"scheduler": {"prefill_layer_segments": "bad"}},
         {"scheduler": {"prefill_layer_segments": [2, 8]}},
         {"scheduler": {"prefill_layer_segments": {"unknown_key": 1}}},
-        {"scheduler": {"prefill_layer_segments": {"enabled": "true"}}},
-        {"scheduler": {"prefill_layer_segments": {"enabled": 1}}},
         {"scheduler": {"prefill_layer_segments": {"min_tokens": 0}}},
         {"scheduler": {"prefill_layer_segments": {"min_tokens": -128}}},
         {"scheduler": {"prefill_layer_segments": {"min_tokens": True}}},
@@ -86,10 +80,6 @@ def test_prefill_layer_segments_config_defaults_and_valid_parsing():
         {"scheduler": {"prefill_layer_segments": {"boundaries": [8, 2, 14]}}},
         {"scheduler": {"prefill_layer_segments": {"boundaries": [True, 8]}}},
         {"scheduler": {"prefill_layer_segments": {"boundaries": [2.0, 8]}}},
-        {"scheduler": {"prefill_layer_segments": {"max_interleave_steps": 0}}},
-        {"scheduler": {"prefill_layer_segments": {"max_interleave_steps": -1}}},
-        {"scheduler": {"prefill_layer_segments": {"max_interleave_steps": False}}},
-        {"scheduler": {"prefill_layer_segments": {"max_interleave_steps": "4"}}},
     ],
 )
 def test_prefill_layer_segments_config_fail_closed_validation(additional_config):
@@ -341,6 +331,41 @@ class _SyntheticDiskEngram(nn.Module):
         return state + delta[:, None, None]
 
 
+class _SyntheticResidentEngram(nn.Module):
+    """In-memory Engram stand-in: like the lookup kernel, rows past the count are zero."""
+
+    supports_fused_post = False
+
+    def __init__(self, layer_id: int, layer_hash_index: int, max_tokens: int, device):
+        super().__init__()
+        self.layer_id = layer_id
+        self.layer_hash_index = layer_hash_index
+        self.embed_tokens = SimpleNamespace(
+            table_memory="device",
+            hashes=None,
+            num_tokens=None,
+        )
+        self.staged_rows = torch.zeros((max_tokens, 24), dtype=torch.float32, device=device)
+        self.lookups: list[tuple[int, int]] = []
+
+    def prepare_embeddings(self, hash_ids):
+        rows = hash_ids.shape[0]
+        # The planes are shared, so the lookup trusts the shared count as it stands.
+        assert hash_ids.data_ptr() == self.embed_tokens.hashes.data_ptr()
+        count = int(self.embed_tokens.num_tokens[0])
+        self.lookups.append((rows, count))
+        live = torch.arange(rows, device=hash_ids.device)[:, None] < count
+        self.staged_rows[:rows].copy_(torch.where(live, hash_ids.float() * 0.001, 0.0))
+
+    def forward(self, hidden_states, hash_ids, token_mask=None, sp_rows=None):
+        del token_mask
+        rows = self.staged_rows[: hash_ids.shape[0]]
+        if sp_rows is not None:
+            rows = sp_rows.local_slice(rows)
+        delta = rows.mean(dim=-1).to(hidden_states.dtype)
+        return hidden_states + delta[:, None, None]
+
+
 class _SyntheticAttention(nn.Module):
     def __init__(
         self,
@@ -576,6 +601,7 @@ def _build_synthetic_model(
     ced_decoder_start: int = 20,
     aux_layers: tuple[int, ...] = (36, 37, 38),
     with_engram: bool = True,
+    resident_engram: bool = False,
     with_sink: bool = True,
     with_glp: bool = False,
     sp_min_rows: int = 0,
@@ -586,11 +612,6 @@ def _build_synthetic_model(
     dtype=torch.float32,
     device=torch.device("cpu"),
 ):
-    monkeypatch.setattr(
-        native,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
     monkeypatch.setattr(native, "get_tensor_model_parallel_world_size", lambda: sp_world_size)
     monkeypatch.setattr(native, "get_tensor_model_parallel_rank", lambda: sp_rank)
     monkeypatch.setattr(native, "gather_rows", _gather)
@@ -634,7 +655,10 @@ def _build_synthetic_model(
         engram = None
         if with_engram and idx in (1, 14):
             h_idx = 0 if idx == 1 else 1
-            engram = _SyntheticDiskEngram(idx, h_idx, max_tokens, device)
+            engram_cls = (
+                _SyntheticResidentEngram if resident_engram else _SyntheticDiskEngram
+            )
+            engram = engram_cls(idx, h_idx, max_tokens, device)
             engram.embed_tokens.hashes = planes[h_idx]
             engram.embed_tokens.num_tokens = engram_hash.num_tokens
             engram_by_layer[idx] = engram
@@ -692,7 +716,7 @@ def _build_synthetic_model(
     model.layers = layers
     model.prefill_sp_min_rows = sp_min_rows
     model.prefill_sp_unreduced = sp_unreduced
-    model.disk_engram = with_engram
+    model.disk_engram = with_engram and not resident_engram
     model.engram_hash = engram_hash
     model.prepared_engram_hashes = planes.permute(1, 0, 2)
     model.embed_input_ids = _embed
@@ -851,6 +875,45 @@ def test_five_segment_forward_bit_identical_with_intervening_decodes_and_buffer_
         assert e.fifo == []
 
 
+def test_resident_engram_rows_survive_a_decode_between_segments(monkeypatch):
+    """Resuming at layer 14 looks up every prefill row, not the decode step's count."""
+    # The query starts come from the forward context, which this harness has none of;
+    # the synthetic hash ignores them.
+    monkeypatch.setattr(
+        native, "_resolve_engram_query_start_loc", lambda *_args: (None, None)
+    )
+    tokens = 12
+    ids = torch.arange(10, 10 + tokens, dtype=torch.int32)
+    positions = torch.arange(100, 100 + tokens, dtype=torch.int64)
+
+    def build():
+        return _build_synthetic_model(
+            monkeypatch, with_engram=True, resident_engram=True, with_sink=False
+        )
+
+    ref_h = build()
+    ref_out, ref_aux = ref_h.model(ids, positions, None)
+    ref_rows = ref_h.engram_by_layer[14].staged_rows[:tokens].clone()
+    assert bool((ref_rows != 0).all())
+
+    seg_h = build()
+    layer_14 = seg_h.engram_by_layer[14]
+    seg_out = seg_aux = None
+    for bounds, is_final in (((0, 14), False), ((14, 20), False), ((20, 40), True)):
+        seg_h.model.set_prefill_layer_segment("req-resident", bounds, is_final=is_final)
+        seg_out, seg_aux = seg_h.model(ids, positions, None)
+        if bounds[0] == 14:
+            assert layer_14.lookups[-1] == (tokens, tokens)
+            assert torch.equal(layer_14.staged_rows[:tokens], ref_rows)
+        if not is_final:
+            _run_intervening_decode(seg_h, decode_tokens=4)
+            assert int(seg_h.model.engram_hash.num_tokens[0]) == 4
+
+    assert torch.equal(seg_out, ref_out)
+    for actual, expected in zip(seg_aux, ref_aux, strict=True):
+        assert torch.equal(actual, expected)
+
+
 # ---------------------------------------------------------------------------
 # 3. RankOrderParts (sp.unreduced) carry save/restore bit-identity
 # ---------------------------------------------------------------------------
@@ -984,6 +1047,51 @@ def test_encoder_only_segment_early_exit(monkeypatch, segments):
     # L20 ran prepare_global_kv, NOT L20 attn/ffn, and norm ran only for decodes.
     assert seg_h.norm_calls == [4] * (len(segments) - 1)
     for e in seg_h.engram_by_layer.values():
+        assert e.fifo == []
+
+
+@pytest.mark.parametrize("encoder_only", [True, False])
+@pytest.mark.parametrize("pauses", range(1, 8))
+def test_the_rest_of_a_chunk_in_one_piece_is_bit_identical(
+    monkeypatch, encoder_only, pauses
+):
+    """The scheduler runs what is left of a chunk in one piece once nothing could
+    use its pauses, from any of the recipe's boundaries."""
+    boundaries = (2, 5, 8, 11, 14, 17, 20)
+    if encoder_only and pauses == len(boundaries):
+        pytest.skip("an encoder-only chunk has no boundary at 20")
+    tokens, end = 12, 21 if encoder_only else 40
+    ids = torch.arange(30, 30 + tokens, dtype=torch.int32)
+    positions = torch.arange(300, 300 + tokens, dtype=torch.int64)
+    qsl = torch.tensor([0, tokens], dtype=torch.int32)
+    lb = torch.full((1, 3), -1, dtype=torch.int32)
+    ced_indices = torch.tensor([0, 1], dtype=torch.int64)
+
+    def build():
+        h = _build_synthetic_model(monkeypatch, with_engram=True, with_sink=False)
+        h.model._ced_encoder_only = encoder_only
+        return h
+
+    whole = build()
+    whole.model.prepare_disk_engram(ids, qsl, lb, early=None)
+    want, want_aux = whole.model(ids, positions, None, ced_indices=ced_indices)
+
+    h = build()
+    cuts = (0, *boundaries[:pauses], end)
+    for start, stop in zip(cuts, cuts[1:]):
+        final = stop == end
+        h.model.set_prefill_layer_segment("req", (start, stop), is_final=final)
+        h.model.prepare_disk_engram(ids, qsl, lb, early=None)
+        got, got_aux = h.model(ids, positions, None, ced_indices=ced_indices)
+        if not final:
+            _run_intervening_decode(h, decode_tokens=4)
+
+    assert h.model.has_paused_prefill() is False
+    assert torch.equal(got, want)
+    for actual, expected in zip(got_aux, want_aux, strict=True):
+        assert torch.equal(actual, expected)
+    assert torch.equal(h.shared_kv["global"], whole.shared_kv["global"])
+    for e in h.engram_by_layer.values():
         assert e.fifo == []
 
 
@@ -1497,6 +1605,48 @@ def test_clear_paused_prefill_and_error_guards(monkeypatch):
     assert vl.has_paused_prefill() is False
 
 
+@pytest.mark.parametrize("aux_layers", [(), (10, 20, 30)])
+def test_a_restored_prompt_row_runs_no_layer(monkeypatch, aux_layers):
+    """A cached prompt's last row comes back as the step's output. No layer runs, no
+    Engram row is staged, and a prefill paused between two layers stays paused."""
+    tokens = 8
+    ids = torch.arange(1, 1 + tokens, dtype=torch.int32)
+    positions = torch.arange(10, 10 + tokens, dtype=torch.int64)
+    h = _build_synthetic_model(
+        monkeypatch, with_engram=True, with_sink=True, aux_layers=aux_layers
+    )
+    model = h.model
+    qsl = torch.tensor([0, tokens], dtype=torch.int32)
+    lookback = torch.full((1, 3), -1, dtype=torch.int32)
+    model.set_prefill_layer_segment("req-long", (0, 2), is_final=False)
+    model.prepare_disk_engram(ids, qsl, lookback, early=None)
+    model(ids, positions, None)
+    carry = model._paused_prefill_carry
+    ran = (len(h.exec_log), list(h.embed_calls), list(h.norm_calls))
+
+    llm = native.DeepseekV41LLMForCausalLM.__new__(native.DeepseekV41LLMForCausalLM)
+    nn.Module.__init__(llm)
+    llm.model = model
+    row, columns = torch.arange(16.0), torch.arange(4.0)
+    llm.restore_prompt_row("req-repeat", row, columns)
+    assert model.active_segment_engram_layer_indices() == ()
+    out = llm(ids[:3], positions[:3])
+    if aux_layers:
+        out, aux = out
+        assert aux == []
+    assert torch.equal(out, row.expand(3, -1)) and out.is_contiguous()
+    assert torch.equal(model._sink_columns[:3], columns.expand(3, -1))
+    assert (len(h.exec_log), list(h.embed_calls), list(h.norm_calls)) == ran
+    assert model._paused_prefill_carry is carry
+    assert model._active_prefill_segment is None
+
+    # The next step is an ordinary one.
+    model.set_prefill_layer_segment("req-long", (2, 40), is_final=True)
+    model.prepare_disk_engram(ids, qsl, lookback, early=None)
+    model(ids, positions, None)
+    assert len(h.exec_log) > ran[0] and not model.has_paused_prefill()
+
+
 # ---------------------------------------------------------------------------
 # 7. CUDA 0-ULP test (runs when GPU is present)
 # ---------------------------------------------------------------------------
@@ -1685,6 +1835,19 @@ def test_skip_gather_lookback_on_non_engram_segments_and_segment_prep_cache(
     runner._spark_store_segment_prep(s0, bdesc, 0, prep_tuple)
     runner._spark_clear_paused_prefill(["req-1"])
     assert runner._spark_try_reuse_segment_prep(s1, bdesc, 0) is None
+
+    # Configured LoRA still reuses cache on non-LoRA requests, skips active LoRAs.
+    runner.lora_config = SimpleNamespace(max_loras=1)
+    runner._spark_store_segment_prep(s0, bdesc, 0, prep_tuple)
+    assert runner._spark_try_reuse_segment_prep(s1, bdesc, 0) is prep_tuple
+    assert runner._spark_try_reuse_segment_prep(s1, bdesc, 1) is None
+    runner._spark_store_segment_prep(s0, bdesc, 1, prep_tuple)
+    assert runner._spark_try_reuse_segment_prep(s1, bdesc, 1) is None
+
+    # Without lora_config, num_active_loras carries cudagraph_dispatch_case (e.g. steered/lite=1).
+    runner.lora_config = None
+    runner._spark_store_segment_prep(s0, bdesc, 1, prep_tuple)
+    assert runner._spark_try_reuse_segment_prep(s1, bdesc, 1) is prep_tuple
 
 
 def test_mid_group_cut_preserves_topk_indices_across_intervening_clobber(monkeypatch):

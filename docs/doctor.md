@@ -19,6 +19,8 @@ bin/spark --shape tp3-triangle doctor  # the recipe at another shape
 | `bin/spark doctor` | any checkout (CI runs it) | nothing outside the repository | [configuration](#configuration-checks) |
 | `bin/spark doctor --live` | the head node | SSH to every node as `ssh_user`, passwordless `sudo -n` there | configuration first; if it is clean, every [live check](#live-checks) on every node, then [checkpoint fragmentation](#checkpoint-fragmentation) |
 | `bin/spark doctor --live --stream-rate` | the head node | as `--live`, the profile's image on every node, and GPUs you may use | every live check, then the [memory read rate](#memory) of every node whose GPU is idle |
+| `bin/spark doctor --check-gates` | head node or local checkout | internet access to `huggingface.co` (uses local or head-node HF token without transmitting it) | verifies Hugging Face repository access and gated **Responsible Use Agreement** acceptance for the configured model, GLP vector, and LoRA adapter |
+| `bin/spark doctor --download` | the head node | SSH to every node + `hf` CLI (or container image fallback) | checks Hugging Face gates, downloads and sha256-verifies the pinned model snapshot, optional GLP vector (copying from an authenticated head node to peers if needed), and optional LoRA adapter |
 | `bin/spark doctor --fragmentation-commands` | the head node | SSH | prints `e4defrag` commands for fragmented checkpoint shards; never runs them |
 
 Output is one line per finding, then a summary. With `--live`, two lines come
@@ -57,7 +59,7 @@ repository. Every one is an error unless marked **warn**.
 | Serving arguments | `--tensor-parallel-size`, `--nnodes` or the drafter's TP differ from the node count; the transport's required settings are missing; `nccl-ring` carries sparknet's `SPARKNET_ROCE_*` settings; the CUDA-graph capture sizes do not end at `--max-cudagraph-capture-size`, which vLLM refuses at startup (the finding names `sizing.max_num_seqs`, from which the recipe derives both); **warn** when the largest capture size is below `--max-num-seqs` x (1 + drafts), so full decode steps run without a CUDA graph |
 | Kernel backend | `--attention-backend`, `--linear-backend`, `--moe-backend`, the drafter's attention backend or `VLLM_DS41_KERNEL_BACKEND` disagree with `kernel_backend` (`tilelang`); a TileLang configuration omits `VLLM_DS41_KERNEL_BACKEND` while its vLLM series has the switch, or sets it once the series records `tilelang-only` (the switch is gone) |
 | Baseline | the configuration and the lock name different baselines |
-| Qualified recipe | **warn** when a multi-node profile drifts from its stack's qualified settings: when the vLLM series includes L2 prefetch (`0781-`) without `VLLM_DS41_L2_PREFETCH_{WO,FFN,NEXT}_MB` set to `15`/`12`/`12` (or an overlaid `l2_prefetch.py` with `15`/`12`/`12` defaults), when `0806-` is present without the shape's `VLLM_DS41_L2_PREFETCH_WO_BANDS` (`17-32=12` for TP3, `17-32=10` for TP4–TP8), when Sparknet `0002-` is present without `SPARKNET_ROCE_MAX_COLLECTIVE_BYTES` (`2097152` for `tp4-ring`, `4194304` for TP3 shapes), or when `environment` (excluding rendered fabric variables and `VLLM_SERVER_DEV_MODE=1`) or `serve_args` differ from the shape's canonical profile |
+| Qualified recipe | **warn** when a multi-node profile drifts from its stack's qualified settings: when the vLLM series includes L2 prefetch (`0781-`) without `VLLM_DS41_L2_PREFETCH_{WO,FFN,NEXT}_MB` set to `15`/`12`/`12` (or an overlaid `l2_prefetch.py` with `15`/`12`/`12` defaults), when `0806-` is present without the shape's `VLLM_DS41_L2_PREFETCH_WO_BANDS` (`17-32=12` for TP3, `17-32=10` for TP4–TP8), when Sparknet `0002-` is present without the `SPARKNET_ROCE_MAX_COLLECTIVE_BYTES` of the shape's profile, or of the release the configuration is based on when it is a site's own build, or when `environment` (excluding rendered fabric variables and `VLLM_SERVER_DEV_MODE=1`) or `serve_args` differ from the shape's canonical profile |
 | Benchmark reference | a `benchmark_reference` is set but is not a repository-relative path to an existing report, or that report was measured on another node count, transport or `kernel_backend`; **warn** when the report does not record one of them |
 | Memory guards | a guard value is missing or not positive; the startup guard is not larger than the steady guard; `host.memguard_warn_gib` is not a non-negative integer, or is not 0 and not larger than the steady guard; `host.defragment_before_start` is set but is not true or false |
 | Deployment | `repository`, `path`, `ready_url` or `ready_timeout_seconds` is empty; `launch_enabled` is not true or false |
@@ -100,6 +102,7 @@ revert it.
 | NVMe APST: no sleep state of 5 ms or more to wake before 1 s idle, nor of 20 ms or more before 30 s | warn | the first Engram read after a pause waits for the drive to wake (11 ms from PS3, 46 ms from PS4) | `nvme_core apst_primary_timeout_ms=2000 apst_secondary_timeout_ms=60000` ([setup](setup.md#nvme-power-states-apst)) |
 | The kernel does not write the hardware clock (NTP status `STA_UNSYNC` set, or no hardware clock device) | warn | while an NTP daemon reports the clock synchronised, the kernel writes the hardware clock at the first sync of a boot and every 11 minutes after; on a GB10 that write can collide with fan and thermal traffic in the embedded controller and cause the [GB10 clock latch](recovery.md#cause-and-prevention). systemd-timesyncd, the DGX OS default, always arms it | `sudo scripts/configure-time-sync` (chrony without `rtcsync`; no reboot) |
 | Onboard Wi-Fi radio off and control plane (`management_ip` / `control_ip`, `*_SOCKET_IFNAME`) not on a wireless interface | warn | the control plane sends packets every decode step; Wi-Fi tail latency stalls the step ([#712](https://github.com/christopherowen/spark-ds41f/issues/712)) | `sudo nmcli radio wifi off`, or move `control_ip` / `*_SOCKET_IFNAME` onto wired or ConnectX-7 links |
+| No mount source of the profile (the checkpoint, its hub, the JIT cache) on a network filesystem (NFS, CIFS/SMB, Ceph, Lustre, GlusterFS, sshfs and the like) | warn | weights are read at load and Engram's on-disk rows while serving, as small direct reads sized for a local NVMe drive; over a network filesystem each one waits on the network | move the named path to the node's local drive |
 | Fan-floor control: DKMS module (version 0.1.5), loaded module, cooling device | warn, first missing layer | `bin/spark bench` and kernel-lab jobs pre-cool through it; serving does not need it | the printed `dkms autoinstall` or `modprobe` command ([dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)) |
 | Fan-floor control: module loaded without its cooling device | warn, one line for all such nodes | The driver refused the unit at probe: it binds only where the EC answers as the firmware it was validated on does. Installing again does not change that | `sudo dmesg \| grep -i dgx-ec` names the check that failed; a site that runs without fan control sets `host.fan_control` to `false` under `set` in `config/site.json`, and the fan checks are skipped |
 | `dgx-fan-control.service` installed | warn | `bin/spark bench` runs its performance curve while measuring. Without it the bench warns and measures on NVIDIA's curve, so its numbers are not comparable with a reference that ran the performance curve. Whether it also runs while serving is the site's choice and is not checked | the printed `install` and `daemon-reload` commands |
@@ -110,8 +113,10 @@ revert it.
 These compare each node with the kernel policy in
 [config/kernel-trial.json](../config/kernel-trial.json): the 4 KiB kernel
 `7.0.0-1019-nvidia`, the 64 KiB kernel `7.0.0-1019-nvidia-64k`, NVIDIA
-580.178.04 and memory-saver 0.4.1. Corrections are collected at the end under
-`Kernel corrections (not executed)`.
+580.178.04 and memory-saver 0.4.2. A node whose installed driver is not 580.178.04 is
+compared with the policy's `archive_sets` instead, the kernels Ubuntu's archive pairs
+with its current driver: `7.0.0-1027` (or `7.0.0-1025` where it runs) and 580.196.07.
+Corrections are collected at the end under `Kernel corrections (not executed)`.
 
 | Check | Severity |
 | --- | --- |
@@ -122,7 +127,7 @@ These compare each node with the kernel policy in
 | A GRUB entry for the 64 KiB kernel, normal boot pinned to the policy's default, and no pending one-shot or recovery override | warn |
 | On 64 KiB: THP `never`, `vm.min_free_kbytes=45166`, `/swap-64k.img` active and `spark-ds41f-kernel-memory.service` active (`spark3-kernel-memory.service` counts as the same policy, with a rename warning) | warn |
 | Memory-saver DKMS installed for the 64 KiB kernel and selected for UVM; with Secure Boot, signed; on 64 KiB, loaded with leaf-table packing on | warn |
-| **The selected profile's kernel recommendations**: the running kernel and page size equal the profile's `host.kernel`; for a profile with `memory_saver_required`, the memory saver is loaded with packing on and the driver is 580.178.04 | warn |
+| **The selected profile's kernel recommendations**: the running kernel and page size equal the profile's `host.kernel`; for a profile with `memory_saver_required`, the memory saver is loaded with packing on and the driver is the policy's for that node | warn |
 | All nodes agree on kernel, page size, driver, loaded NVIDIA module sources, packing, THP, free-memory reserve, Secure Boot state and CPU governors | error |
 
 The 64 KiB kernel and memory saver are recommended for the 1M-context profiles,
@@ -154,7 +159,7 @@ error).
 | --- | --- |
 | The serving container exists and is running | error |
 | Its image tag and vLLM command line equal the configuration's | error |
-| Its environment (`Config.Env`) equals the configuration's: each variable `cluster start` passes (the profile's `environment` plus the per-node values it adds) has its value, and every other variable is the container image's own with the image's value; an extra, missing or different variable fails | error |
+| Its environment (`Config.Env`) equals the configuration's: each variable `cluster start` passes (the profile's `environment` plus the per-node values it adds) has its value, and every other variable is the container image's own with the image's value; an extra, missing or different variable fails. The head's API key is compared with `set.server.api_key` of `config/site.json`; the finding never prints it | error |
 | Its bind mounts (`HostConfig.Binds`) equal the configuration's `container.mounts`; an extra, missing or different mount fails | error |
 | The running container's immutable image has the configuration's `expected_labels` | error |
 | Every node's running image has the same ordered layer digests and runtime `Config` | error |

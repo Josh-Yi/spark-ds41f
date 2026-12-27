@@ -1111,8 +1111,13 @@ def moe_combine_v41_roce(
         roce_send_slot_offset,
         roce_stage_epilogue,
         roce_stage_pack_from_ptr,
+        staged_block_shift,
+        staged_ring_bytes,
+        staged_row_cols,
     )
 
+    row_cols = staged_row_cols(direct_roce_spec, hidden)
+    assert not direct_roce_spec.part_tiles or hidden == direct_roce_spec.row_tiles * 128
     rows, layout_rows = T.dynamic("rows, layout_rows")
     shared_rows, n_counters = T.dynamic("shared_rows, n_counters")
     while hidden % block_D:
@@ -1184,7 +1189,8 @@ def moe_combine_v41_roce(
                     T.address_of(ov[0]),
                     region_base,
                     send_slot_off,
-                    (T.cast(row, T.int64) * hidden + T.cast(col, T.int64)) * 2,
+                    (T.cast(row, T.int64) * row_cols + T.cast(col, T.int64)) * 2
+                    + T.cast(staged_block_shift(direct_roce_spec, rows, col), T.int64),
                 )
             roce_stage_epilogue(
                 counters,
@@ -1193,7 +1199,7 @@ def moe_combine_v41_roce(
                 stage_index,
                 rung_index,
                 grid_d * rows,
-                rows * hidden * 2,
+                staged_ring_bytes(direct_roce_spec, rows, hidden),
                 seq,
                 tx,
             )
@@ -1437,6 +1443,7 @@ class MoeDispatchV41Plan:
             DIRECT_ROCE_MAX_ROWS,
             direct_spec_from_handle,
             tp_direct_handle,
+            two_step_spec,
         )
 
         if self.min_routes <= DIRECT_ROCE_MAX_ROWS * self.topk:
@@ -1451,6 +1458,15 @@ class MoeDispatchV41Plan:
                     for s in (False, True)
                     for w in weights
                 }
+                block_spec = two_step_spec(handle, hidden)
+                if block_spec is not None:
+                    kernels["roce_two_step_combine_kernels"] = {
+                        (s, w): prepare.call(
+                            moe_combine_v41_roce, hidden, topk, block_spec, s, w
+                        )
+                        for s in (False, True)
+                        for w in weights
+                    }
         return kernels
 
     def bind(self) -> None:
@@ -1584,7 +1600,13 @@ class MoeDispatchV41Plan:
             from .roce_direct import direct_spec_from_handle
 
             key = (shared is not None, topk_weights is not None)
-            roce_map = getattr(self, "roce_combine_kernels", None)
+            roce_map = getattr(
+                self,
+                "roce_two_step_combine_kernels"
+                if getattr(direct_roce, "part_tiles", 0)
+                else "roce_combine_kernels",
+                None,
+            )
             kernel = roce_map.get(key) if roce_map is not None else None
             if kernel is None:
                 spec = direct_spec_from_handle(direct_roce)
@@ -4509,9 +4531,11 @@ __device__ __forceinline__ int tl_w2_write_dead_rows(
     int M,
     int bx,
     int hidden,
-    int has_shared) {
+    int has_shared,
+    int out_cols = 0) {
   const int tx = (int)threadIdx.x;
   const int col = bx * 128 + tx;
+  const int out_stride = out_cols ? out_cols : hidden;
   const uint16_t* sh = reinterpret_cast<const uint16_t*>(shared_bf16);
   uint16_t* out = reinterpret_cast<uint16_t*>(out_bf16);
   // Reuse C_smem (>= 4096 bytes) for dead token indices: sm_buf[0] = count, sm_buf[1..128] = toks.
@@ -4543,9 +4567,9 @@ __device__ __forceinline__ int tl_w2_write_dead_rows(
         const float sf = __fadd_rn(
             0.0f, __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&sbits)));
         const __nv_bfloat16 ob = __float2bfloat16_rn(sf);
-        out[(size_t)dtok * hidden + col] = *reinterpret_cast<const uint16_t*>(&ob);
+        out[(size_t)dtok * out_stride + col] = *reinterpret_cast<const uint16_t*>(&ob);
       } else {
-        out[(size_t)dtok * hidden + col] = 0u;
+        out[(size_t)dtok * out_stride + col] = 0u;
       }
     }
   }
@@ -4565,8 +4589,10 @@ __device__ __forceinline__ int tl_w2_fused_combine_epilogue(
     int bx,
     int n_slabs,
     int hidden,
-    int has_shared) {
+    int has_shared,
+    int out_cols = 0) {
   const int tx = (int)threadIdx.x;
+  const int out_stride = out_cols ? out_cols : hidden;
   const uint16_t* c_sm = reinterpret_cast<const uint16_t*>(c_smem_bf16);
   uint16_t* scr = reinterpret_cast<uint16_t*>(scratch_bf16);
   const uint16_t* sh = reinterpret_cast<const uint16_t*>(shared_bf16);
@@ -4653,7 +4679,7 @@ __device__ __forceinline__ int tl_w2_fused_combine_epilogue(
       acc = __fadd_rn(acc, sf);
     }
     const __nv_bfloat16 ob = __float2bfloat16_rn(acc);
-    out[(size_t)tok * hidden + col] = *reinterpret_cast<const uint16_t*>(&ob);
+    out[(size_t)tok * out_stride + col] = *reinterpret_cast<const uint16_t*>(&ob);
   }
   return written;
 }
@@ -5271,8 +5297,15 @@ def _w2_fused_combine_1bit_impl(
             render_direct_source,
             roce_read_seq,
             roce_send_slot_offset,
+            slice_order_other,
+            slice_order_tile,
+            staged_block_shift,
+            staged_ring_bytes,
+            staged_row_cols,
         )
 
+        assert not direct_roce_spec.part_tiles or n_slabs == direct_roce_spec.row_tiles
+        row_cols = staged_row_cols(direct_roce_spec, N)
         header = (
             _COMBINED_2K_W2_1BIT_HEADER
             + "\n"
@@ -5282,6 +5315,7 @@ def _w2_fused_combine_1bit_impl(
         )
     else:
         header = _COMBINED_2K_W2_1BIT_HEADER
+    sliced = use_roce and direct_roce_spec.sliced
 
     M, tiles, num_experts, num_exc = T.dynamic("M, tiles, num_experts, num_exc")
     n_counters = T.dynamic("n_counters") if use_roce else None
@@ -5315,9 +5349,12 @@ def _w2_fused_combine_1bit_impl(
         slot_bytes,
         stage_index,
         rung_index,
+        slice_index,
     ):
-        with T.Kernel(n_slabs, tiles, threads=threads) as (bx, t):
+        with T.Kernel(n_slabs, tiles, threads=threads) as (gx, gy):
             T.import_source(header)
+            bx = slice_order_tile(direct_roce_spec, gx, gy, tiles) if sliced else gx
+            t = slice_order_other(direct_roce_spec, gx, gy, tiles) if sliced else gy
             A_shared = T.alloc_shared((stages, block_M, block_K), T.float8_e4m3fn)
             B_shared = T.alloc_shared(
                 (stages, block_N, block_K),
@@ -5413,7 +5450,14 @@ def _w2_fused_combine_1bit_impl(
                                 T.address_of(Shared[0, 0]),
                                 T.call_extern(
                                     "roce_ptr",
-                                    region_base + send_slot_d,
+                                    region_base
+                                    + send_slot_d
+                                    + T.cast(
+                                        staged_block_shift(
+                                            direct_roce_spec, M, bx * slab_N
+                                        ),
+                                        T.int64,
+                                    ),
                                     dtype="handle",
                                 ),
                                 T.address_of(C_smem[0, 0]),
@@ -5421,26 +5465,43 @@ def _w2_fused_combine_1bit_impl(
                                 bx,
                                 N,
                                 has_shared,
+                                row_cols,
                             )
                             if n_dead_d > 0:
                                 T.sync_threads()
                                 if tx == 0:
                                     last_d = T.alloc_var(T.uint32)
-                                    last_d = T.call_extern(
-                                        "uint32",
-                                        "tl_roce_doorbell_weighted",
-                                        T.address_of(counters[stage_index]),
-                                        T.cast(M * n_slabs, T.uint32),
-                                        T.cast(n_dead_d, T.uint32),
-                                        T.call_extern(
-                                            "roce_ptr",
+                                    if sliced:
+                                        last_d = T.call_extern(
+                                            "uint32",
+                                            "tl_roce_slice_epilogue",
+                                            T.address_of(counters[0]),
+                                            stage_index,
+                                            slice_index,
+                                            rung_index,
+                                            bx,
+                                            T.cast(n_dead_d, T.uint32),
+                                            T.cast(M, T.uint32),
                                             region_base + T.cast(ctrl_off, T.int64),
-                                            dtype="handle",
-                                        ),
-                                        T.cast(M * N * 2, T.uint32),
-                                        seq_d,
-                                        T.address_of(counters[rung_index]),
-                                    )
+                                            M,
+                                            seq_d,
+                                        )
+                                    else:
+                                        last_d = T.call_extern(
+                                            "uint32",
+                                            "tl_roce_doorbell_weighted",
+                                            T.address_of(counters[stage_index]),
+                                            T.cast(M * n_slabs, T.uint32),
+                                            T.cast(n_dead_d, T.uint32),
+                                            T.call_extern(
+                                                "roce_ptr",
+                                                region_base + T.cast(ctrl_off, T.int64),
+                                                dtype="handle",
+                                            ),
+                                            staged_ring_bytes(direct_roce_spec, M, N),
+                                            seq_d,
+                                            T.address_of(counters[rung_index]),
+                                        )
                                     if last_d != T.uint32(0):
                                         pdl.trigger()
                         else:
@@ -5628,6 +5689,14 @@ def _w2_fused_combine_1bit_impl(
                 if use_roce:
                     seq = roce_read_seq(counters)
                     send_slot_off = roce_send_slot_offset(send_off, slot_bytes, seq)
+                    out_off = (
+                        region_base
+                        + send_slot_off
+                        + T.cast(
+                            staged_block_shift(direct_roce_spec, M, bx * slab_N),
+                            T.int64,
+                        )
+                    )
                     w_tot = T.alloc_var(T.int32)
                     w_tot = T.call_extern(
                         "int32",
@@ -5639,15 +5708,12 @@ def _w2_fused_combine_1bit_impl(
                         T.address_of(Scratch[0, 0, 0]),
                         T.address_of(DoneCnt[0, 0]),
                         T.address_of(Shared[0, 0]),
-                        T.call_extern(
-                            "roce_ptr",
-                            region_base + send_slot_off,
-                            dtype="handle",
-                        ),
+                        T.call_extern("roce_ptr", out_off, dtype="handle"),
                         bx,
                         n_slabs,
                         N,
                         has_shared,
+                        row_cols,
                     )
                     if t == 0:
                         w_tot = w_tot + T.call_extern(
@@ -5655,36 +5721,49 @@ def _w2_fused_combine_1bit_impl(
                             f"tl_w2_write_dead_rows<{topk}>",
                             T.address_of(RoutePos[0, 0]),
                             T.address_of(Shared[0, 0]),
-                            T.call_extern(
-                                "roce_ptr",
-                                region_base + send_slot_off,
-                                dtype="handle",
-                            ),
+                            T.call_extern("roce_ptr", out_off, dtype="handle"),
                             T.address_of(C_smem[0, 0]),
                             M,
                             bx,
                             N,
                             has_shared,
+                            row_cols,
                         )
                     if w_tot > 0:
                         T.sync_threads()
                         if tx == 0:
                             last_w = T.alloc_var(T.uint32)
-                            last_w = T.call_extern(
-                                "uint32",
-                                "tl_roce_doorbell_weighted",
-                                T.address_of(counters[stage_index]),
-                                T.cast(M * n_slabs, T.uint32),
-                                T.cast(w_tot, T.uint32),
-                                T.call_extern(
-                                    "roce_ptr",
+                            if sliced:
+                                last_w = T.call_extern(
+                                    "uint32",
+                                    "tl_roce_slice_epilogue",
+                                    T.address_of(counters[0]),
+                                    stage_index,
+                                    slice_index,
+                                    rung_index,
+                                    bx,
+                                    T.cast(w_tot, T.uint32),
+                                    T.cast(M, T.uint32),
                                     region_base + T.cast(ctrl_off, T.int64),
-                                    dtype="handle",
-                                ),
-                                T.cast(M * N * 2, T.uint32),
-                                seq,
-                                T.address_of(counters[rung_index]),
-                            )
+                                    M,
+                                    seq,
+                                )
+                            else:
+                                last_w = T.call_extern(
+                                    "uint32",
+                                    "tl_roce_doorbell_weighted",
+                                    T.address_of(counters[stage_index]),
+                                    T.cast(M * n_slabs, T.uint32),
+                                    T.cast(w_tot, T.uint32),
+                                    T.call_extern(
+                                        "roce_ptr",
+                                        region_base + T.cast(ctrl_off, T.int64),
+                                        dtype="handle",
+                                    ),
+                                    staged_ring_bytes(direct_roce_spec, M, N),
+                                    seq,
+                                    T.address_of(counters[rung_index]),
+                                )
                             if last_w != T.uint32(0):
                                 pdl.trigger()
                 else:
@@ -5745,6 +5824,7 @@ def _w2_fused_combine_1bit_impl(
                 slot_bytes: T.int32,
                 stage_index: T.int32,
                 rung_index: T.int32,
+                slice_index: T.int32,
             ):
                 body(
                     A,
@@ -5770,6 +5850,7 @@ def _w2_fused_combine_1bit_impl(
                     slot_bytes,
                     stage_index,
                     rung_index,
+                    slice_index,
                 )
 
         else:
@@ -5797,6 +5878,7 @@ def _w2_fused_combine_1bit_impl(
                 slot_bytes: T.int32,
                 stage_index: T.int32,
                 rung_index: T.int32,
+                slice_index: T.int32,
             ):
                 body(
                     A,
@@ -5822,6 +5904,7 @@ def _w2_fused_combine_1bit_impl(
                     slot_bytes,
                     stage_index,
                     rung_index,
+                    slice_index,
                 )
 
         return moe_w2_fused_combine_1bit_roce
@@ -5871,6 +5954,7 @@ def _w2_fused_combine_1bit_impl(
                 None,
                 None,
                 None,
+                None,
             )
 
     else:
@@ -5910,6 +5994,7 @@ def _w2_fused_combine_1bit_impl(
                 Shared,
                 Out,
                 has_shared,
+                None,
                 None,
                 None,
                 None,
@@ -8531,9 +8616,9 @@ class MoeExpertsV41Plan:
                 )
         if self.has_decode_1bit:
             # 3-stage unpacked FP4 TMA pipelining (60.3 KiB, 1 CTA/SM) hides
-            # cold-LPDDR5X latency on low-row decode (M=2..15), while 2-stage
-            # unpacked FP4 (41.0 KiB, 2 CTAs/SM) wins on M==1 and M>=16 without
-            # packed-FP4 SMEM unpack overhead.
+            # cold-LPDDR5X latency at every row count from 2 up. 2-stage unpacked
+            # FP4 (41.0 KiB, 2 CTAs/SM) wins only at one row
+            # (experiments/2026-12-24-candidate-90, over a cold L2).
             kernels["decode_w13_1bit"] = prepare.call(
                 w13_fused_swiglu_1bit,
                 2 * inter,
@@ -8584,10 +8669,27 @@ class MoeExpertsV41Plan:
                     swiglu_limit=self.swiglu_limit,
                     slot_map=self.slot_map,
                 )
-            from .roce_direct import direct_spec_from_handle, tp_direct_handle
+            from .roce_direct import (
+                direct_spec_from_handle,
+                tp_direct_handle,
+                two_step_staging_spec,
+            )
 
             roce_handle = tp_direct_handle()
             if roce_handle is not None:
+                block_spec = two_step_staging_spec(roce_handle, hidden)
+                if block_spec is not None:
+                    kernels["decode_w2_1bit_roce_two_step"] = prepare.call(
+                        w2_fused_combine_1bit_roce,
+                        hidden,
+                        inter,
+                        block_spec,
+                        topk=topk,
+                        block_M=self.decode_block_M,
+                        block_N=self.block_N,
+                        num_stages=w2_decode_stages,
+                        slot_map=self.slot_map,
+                    )
                 spec = direct_spec_from_handle(roce_handle)
                 kernels["decode_w2_1bit_roce"] = prepare.call(
                     w2_fused_combine_1bit_roce,
@@ -8673,12 +8775,19 @@ class MoeExpertsV41Plan:
             return out
 
         def bind() -> None:
-            from .roce_direct import direct_spec_from_handle, tp_direct_handle
+            from .roce_direct import (
+                direct_spec_from_handle,
+                tp_direct_handle,
+                two_step_staging_spec,
+            )
 
             roce_handle = tp_direct_handle()
-            self._decode_roce_spec = (
-                direct_spec_from_handle(roce_handle) if roce_handle is not None else None
-            )
+            self._decode_roce_spec = self._decode_roce_two_step_spec = None
+            if roce_handle is not None:
+                self._decode_roce_spec = direct_spec_from_handle(roce_handle)
+                self._decode_roce_two_step_spec = two_step_staging_spec(
+                    roce_handle, self.hidden
+                )
             for name, kernel in _launch(self.kernels()).items():
                 setattr(self, name, kernel)
             for dispatch in self._dispatches():
@@ -9154,7 +9263,7 @@ class MoeExpertsV41Plan:
             exc_data2 = dummy_exc
 
         if (
-            2 <= rows <= 3
+            rows == 2
             and self.has_mega_decode_1bit
             and hasattr(self, "decode_mega_1bit")
         ):
@@ -9258,7 +9367,7 @@ class MoeExpertsV41Plan:
 
         w13_kernel = (
             self.decode_w13_1bit_m1
-            if (rows == 1 or rows >= 16) and hasattr(self, "decode_w13_1bit_m1")
+            if rows == 1 and hasattr(self, "decode_w13_1bit_m1")
             else self.decode_w13_1bit
         )
         w13_kernel(
@@ -9281,12 +9390,16 @@ class MoeExpertsV41Plan:
         sh_buf = shared[:rows] if shared is not None else out[:rows]
         w2_tail_args = (bt2,) if bt2 is not None else ()
         if direct_roce is not None:
-            from .roce_direct import direct_spec_from_handle
+            from .roce_direct import staging_spec
 
-            spec = direct_spec_from_handle(direct_roce)
+            spec = staging_spec(direct_roce)
             bound_spec = getattr(self, "_decode_roce_spec", None)
             if bound_spec == spec and hasattr(self, "decode_w2_1bit_roce"):
                 w2_kernel = self.decode_w2_1bit_roce
+            elif spec.part_tiles and spec == getattr(
+                self, "_decode_roce_two_step_spec", None
+            ):
+                w2_kernel = self.decode_w2_1bit_roce_two_step
             else:
                 w2_kernel = _roce_w2_1bit_kernel(
                     self.hidden,
@@ -9320,6 +9433,7 @@ class MoeExpertsV41Plan:
                 int(direct_roce.slot_bytes),
                 int(direct_roce.stage_idx),
                 int(direct_roce.rung_idx),
+                int(direct_roce.slice_idx) if spec.sliced else 0,
             )
             return out
         self.decode_w2_1bit(

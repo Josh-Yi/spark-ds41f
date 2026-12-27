@@ -24,7 +24,6 @@ pytestmark = pytest.mark.cpu_test
 
 @dataclass(frozen=True, slots=True)
 class _FakeSegConfig:
-    enabled: bool = True
     min_tokens: int = 512
     boundaries: tuple[int, ...] = (2, 8, 14, 20)
     max_interleave_steps: int = 2
@@ -63,7 +62,6 @@ def _make_scheduler(
     block_size: int = 16,
     enable_prefix_caching: bool = True,
     ced_model: bool = False,
-    pp_size: int = 1,
 ):
     utils = pytest.importorskip("tests.v1.core.utils")
     monkeypatch.setattr(
@@ -93,12 +91,11 @@ def _make_scheduler(
     scheduler.sink_rejection = False
     if seg_cfg is not None:
         scheduler._prefill_segments_cfg = seg_cfg
+        scheduler._PREFILL_INTERLEAVE_STEPS = seg_cfg.max_interleave_steps
     if ced_model:
         hf_cfg = scheduler.vllm_config.model_config.hf_config
         hf_cfg.compress_ratios = [4] * 20 + [1] * 20
         hf_cfg.kv_source_layer_ids = [0, 20]
-    if pp_size != 1:
-        scheduler.parallel_config.pipeline_parallel_size = pp_size
     return utils, scheduler
 
 
@@ -146,7 +143,6 @@ def test_solo_long_prefill_runs_unsegmented_and_concurrent_steps_through_segment
     monkeypatch, tmp_path
 ):
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=2,
@@ -174,8 +170,14 @@ def test_solo_long_prefill_runs_unsegmented_and_concurrent_steps_through_segment
     _complete_step(scheduler, s2)
     assert solo.is_finished()
 
-    # With another request waiting, long prefill steps through encoder_only
-    # and prompt-final full segments with deferred prefix-cache sealing.
+    # While something could use the pauses, a long prefill steps through
+    # encoder_only and prompt-final full segments with deferred prefix-cache
+    # sealing. Nothing takes the pauses here, so the pieces run back to back.
+    monkeypatch.setattr(
+        scheduler,
+        "_spark_has_concurrent_work_for_segments",
+        lambda *a, **kw: True,
+    )
     req = _make_req(utils, "long", 2000, token_offset=100)
     req.max_tokens = 16
     waiting_peer = _make_req(utils, "peer", 2000, token_offset=5000)
@@ -240,11 +242,23 @@ def test_solo_long_prefill_runs_unsegmented_and_concurrent_steps_through_segment
             _complete_step(scheduler, out)
 
 
+def test_a_waiting_long_prompt_does_not_split_the_one_before_it(monkeypatch, tmp_path):
+    """Another long prompt cannot run in a pause, so it does not cause one."""
+    utils, scheduler = _make_scheduler(
+        monkeypatch, tmp_path, seg_cfg=_FakeSegConfig(), ced_model=True
+    )
+    scheduler.add_request(_make_req(utils, "first", 2000, token_offset=300))
+    scheduler.add_request(_make_req(utils, "behind", 2000, token_offset=600))
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["first"] == THRESHOLD
+    assert out.prefill_layer_segment is None
+    assert out.prefill_segment_final is True
+
+
 def test_intervening_decode_steps_and_unhashed_kv_between_segments(
     monkeypatch, tmp_path
 ):
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=2,
@@ -318,7 +332,6 @@ def test_newly_arrived_short_prompt_preempts_before_next_segment(
     monkeypatch, tmp_path
 ):
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 5, 8, 11, 14, 17, 20),
         max_interleave_steps=1,
@@ -386,12 +399,16 @@ def test_abort_of_paused_prefill_clears_state_and_avoids_cache_pollution(
     from vllm.v1.request import RequestStatus
 
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=2,
     )
     utils, scheduler = _make_scheduler(monkeypatch, tmp_path, seg_cfg=seg_cfg)
+    monkeypatch.setattr(
+        scheduler,
+        "_spark_has_concurrent_work_for_segments",
+        lambda *a, **kw: True,
+    )
     long_req = _make_req(utils, "long", 800, token_offset=500)
     peer_req = _make_req(utils, "peer_long", 800, token_offset=1500)
     scheduler.add_request(long_req)
@@ -420,7 +437,6 @@ def test_preemption_prefers_non_paused_victim_and_cleans_up_paused_when_forced(
     from vllm.v1.request import RequestStatus
 
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=64,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=4,
@@ -495,17 +511,11 @@ def test_preemption_prefers_non_paused_victim_and_cleans_up_paused_when_forced(
     assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
 
 
-def test_disabled_or_pp_gt_1_preserves_normal_scheduler_behavior(
-    monkeypatch, tmp_path
-):
-    # Case 1: enabled=False
+def test_disabled_preserves_normal_scheduler_behavior(monkeypatch, tmp_path):
     off_dir = tmp_path / "off"
     off_dir.mkdir(exist_ok=True)
-    utils, sched_off = _make_scheduler(
-        monkeypatch,
-        off_dir,
-        seg_cfg=_FakeSegConfig(enabled=False, min_tokens=512),
-    )
+    utils, sched_off = _make_scheduler(monkeypatch, off_dir, seg_cfg=None)
+    assert sched_off._prefill_segments_cfg is None
     req = _make_req(utils, "long", 800, token_offset=700)
     sched_off.add_request(req)
     out = sched_off.schedule()
@@ -513,23 +523,6 @@ def test_disabled_or_pp_gt_1_preserves_normal_scheduler_behavior(
     assert out.prefill_layer_segment is None
     assert out.prefill_segment_final is True
     assert req.num_computed_tokens == 800
-
-    # Case 2: enabled=True but pp_size=2 -> automatically disabled
-    pp2_dir = tmp_path / "pp2"
-    pp2_dir.mkdir(exist_ok=True)
-    utils, sched_pp = _make_scheduler(
-        monkeypatch,
-        pp2_dir,
-        seg_cfg=_FakeSegConfig(enabled=True, min_tokens=512),
-        pp_size=2,
-    )
-    req_pp = _make_req(utils, "long_pp", 800, token_offset=710)
-    sched_pp.add_request(req_pp)
-    out_pp = sched_pp.schedule()
-    assert dict(out_pp.num_scheduled_tokens) == {"long_pp": 800}
-    assert out_pp.prefill_layer_segment is None
-    assert out_pp.prefill_segment_final is True
-    assert req_pp.num_computed_tokens == 800
 
 
 def test_engine_core_step_with_batch_queue_skips_sampling_for_non_final_segments(
@@ -539,7 +532,6 @@ def test_engine_core_step_with_batch_queue_skips_sampling_for_non_final_segments
     from vllm.v1.outputs import ModelRunnerOutput
 
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=2,
@@ -740,7 +732,6 @@ def test_encoder_only_coalesces_one_layer_trailing_tail(monkeypatch, tmp_path):
     dropped: encoder_only coalesces [14, 20) + [20, 21) into [14, 21) while
     prompt-final chunks still split at 20 into [14, 20) + [20, 40)."""
     seg_cfg = _FakeSegConfig(
-        enabled=True,
         min_tokens=512,
         boundaries=(2, 8, 14, 20),
         max_interleave_steps=2,
@@ -764,7 +755,7 @@ def test_encoder_only_coalesces_one_layer_trailing_tail(monkeypatch, tmp_path):
 
     # Single boundary at 20 on encoder_only -> coalesces away completely (unsegmented).
     scheduler._prefill_segments_cfg = _FakeSegConfig(
-        enabled=True, min_tokens=512, boundaries=(20,), max_interleave_steps=2
+        min_tokens=512, boundaries=(20,), max_interleave_steps=2
     )
     is_enc_single, segs_single = scheduler._compute_prefill_segments(
         req, 0, THRESHOLD
@@ -774,10 +765,86 @@ def test_encoder_only_coalesces_one_layer_trailing_tail(monkeypatch, tmp_path):
 
     # Trailing boundary at 39 on a 40-layer full chunk (40 - 39 <= 1) is also dropped.
     scheduler._prefill_segments_cfg = _FakeSegConfig(
-        enabled=True, min_tokens=512, boundaries=(14, 39), max_interleave_steps=2
+        min_tokens=512, boundaries=(14, 39), max_interleave_steps=2
     )
     is_enc_39, segs_39 = scheduler._compute_prefill_segments(
         req, THRESHOLD, 2000 - THRESHOLD
     )
     assert is_enc_39 is False
     assert segs_39 == ((0, 14), (14, 40))
+
+
+_PAUSES = (2, 5, 8, 11, 14, 17, 20)
+
+
+@pytest.mark.parametrize(
+    "waiting, pieces",
+    [
+        # Up to two step budgets (2 x 1024 tokens) behind the chunk: every pause.
+        ([], _PAUSES),
+        ([2000], _PAUSES),
+        # Over two, every second one; over four, every fourth.
+        ([2000, 2000], (5, 11, 17)),
+        ([2000, 2000, 2000], (11,)),
+        ([64] * 40, (5, 11, 17)),
+    ],
+)
+def test_a_prompt_backlog_thins_out_the_pauses(
+    monkeypatch, tmp_path, waiting, pieces
+):
+    utils, scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        seg_cfg=_FakeSegConfig(boundaries=_PAUSES, max_interleave_steps=1),
+        ced_model=True,
+    )
+    req = _make_req(utils, "long", 2000, token_offset=50)
+    # Its own tokens are not behind it.
+    scheduler.add_request(req)
+    for i, tokens in enumerate(waiting):
+        scheduler.add_request(
+            _make_req(utils, f"w{i}", tokens, token_offset=5000 + 500 * i)
+        )
+
+    def segments(*points):
+        return tuple(zip(points, points[1:]))
+
+    _, encoder = scheduler._compute_prefill_segments(req, 0, THRESHOLD)
+    _, final = scheduler._compute_prefill_segments(req, THRESHOLD, 2000 - THRESHOLD)
+    # The encoder's last pause, one layer before its end, is dropped when it is kept.
+    assert encoder == segments(0, *(p for p in pieces if p < 20), 21)
+    assert final == segments(0, *pieces, 40)
+
+
+def test_cached_prompts_are_no_backlog(monkeypatch, tmp_path):
+    utils, scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        seg_cfg=_FakeSegConfig(boundaries=_PAUSES),
+        ced_model=True,
+    )
+    req = _make_req(utils, "long", 2000, token_offset=50)
+    for i in range(4):
+        scheduler.add_request(
+            _make_req(utils, f"w{i}", 2000, token_offset=5000 + 500 * i)
+        )
+    assert scheduler._spark_prefill_pause_stride(req) == 4
+    monkeypatch.setattr(
+        scheduler, "_spark_waiting_computed_tokens", lambda other: 1984
+    )
+    assert scheduler._spark_prefill_pause_stride(req) == 1
+
+
+@pytest.mark.parametrize("boundaries, kept", [((20,), (20,)), ((2, 8, 14), (8,))])
+def test_a_backlog_always_leaves_a_pause(monkeypatch, tmp_path, boundaries, kept):
+    utils, scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        seg_cfg=_FakeSegConfig(boundaries=boundaries),
+        ced_model=True,
+    )
+    req = _make_req(utils, "long", 2000, token_offset=50)
+    monkeypatch.setattr(scheduler, "_spark_prefill_pause_stride", lambda r: 4)
+    _, final = scheduler._compute_prefill_segments(req, THRESHOLD, 2000 - THRESHOLD)
+    points = (0, *kept, 40)
+    assert final == tuple(zip(points, points[1:]))

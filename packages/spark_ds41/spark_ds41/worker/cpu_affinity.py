@@ -13,8 +13,6 @@ every process and thread is placed deterministically onto its matching processor
 and L3 cache domain with zero overlap on critical serving cores:
 - `proxy_cpus`: prime Cluster-1 Cortex-X925 (CPU 19) for `sparknet-proxy` (TP RoCE);
   empty `()` on single-node local shapes (`tp1`) where no RoCE proxy exists.
-- `pp_proxy_cpus`: dedicated Cluster-1 Cortex-X925 (CPU 16) for `sparknet-p2p` when
-  pipeline-parallel one-shot P2P (`VLLM_PP_SPARKNET_P2P=1`) is active.
 - `worker_main_cpus`: dedicated Cluster-1 Cortex-X925 (CPU 18 on multi-node, sharing
   the 16 MiB L3 with `sparknet-proxy` and `EngineCore`; prime CPU 19 on `tp1`) for
   `VLLM::Worker_TP*`, with `torch.set_num_threads(1)` once steady-state serving starts.
@@ -53,18 +51,12 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENV_ROCE_CPU_AFFINITY = "VLLM_ROCE_CPU_AFFINITY"
-ENV_ROCE_AUX_EFFICIENCY = "VLLM_ROCE_AUX_EFFICIENCY_CORES"
 ENV_CONTAINER_CPUSET = "VLLM_CONTAINER_CPUSET"
 ENV_SPARKNET_PROXY_CPU = "SPARKNET_ROCE_PROXY_CPU"
-ENV_SPARKNET_PP_PROXY_CPU = "SPARKNET_ROCE_PP_PROXY_CPU"
 ENV_SPARKNET_MESH_WORKER_CPU = "SPARKNET_ROCE_MESH_WORKER_CPU"
 ENV_SPARKNET_MESH_RELAY_CPU = "SPARKNET_ROCE_MESH_RELAY_CPU"
-ENV_PP_SPARKNET_P2P = "VLLM_PP_SPARKNET_P2P"
 ENV_ENGRAM_CPU_AFFINITY = "SPARK_DS41F_ENGRAM_CPU_AFFINITY"
 _SYMBOLIC_PROXY_VALUES = {"", "big", "fast", "auto", "dedicated"}
-_TRUTHY = {"1", "true", "yes", "on"}
-_FALSY = {"0", "false", "no", "off", "none"}
 _NCCL_THREAD_PREFIXES = ("NCCL Progress", "NCCL Service")
 # Linux truncates `/proc/<pid>/task/<tid>/comm` to TASK_COMM_LEN - 1 (15 bytes),
 # so `"WorkerAsyncOutputCopy"` appears as `"WorkerAsyncOutp"` and
@@ -86,7 +78,6 @@ class CpuAffinityPlan:
     api_server_cpus: tuple[int, ...]
     aux_efficiency_cpus: tuple[int, ...] = ()
     cluster0_fast_cpus: tuple[int, ...] = ()
-    pp_proxy_cpus: tuple[int, ...] = ()
     nccl_proxy_cpus: tuple[int, ...] = ()
     engram_cpus: tuple[int, ...] = ()
     compile_cpus: tuple[int, ...] = ()
@@ -298,55 +289,13 @@ def discover_cpu_topology(
     caps = _cpu_capacity_map(root)
     if l3_kib or caps:
         # Order fast cores ascending by (L3 cache size, perf metric, cpu_capacity, CPU ID)
-        # so the highest-ranked cores (selected for proxy, worker_main, engine_core, pp_proxy)
+        # so the highest-ranked cores (selected for proxy, worker_main, engine_core)
         # reside in the largest L3 cache cluster (16 MiB Cluster 1 on GB10), with the
         # highest-binned prime core (CPU 19, cap=1024) at `fast[-1]`.
         fast.sort(
             key=lambda c: (l3_kib.get(c, 0), metrics.get(c, 0), caps.get(c, 0), c)
         )
     return tuple(fast), tuple(efficiency)
-
-
-def configure_from_vllm_config(vllm_config: object = None) -> None:
-    """Propagate ``roce_aux_efficiency_cores`` and ``pipeline_parallel.sparknet_p2p``
-    from ``vllm_config.additional_config`` before worker CPU affinity and P2P init."""
-    from spark_ds41.cluster_features import (
-        get_pp_sparknet_p2p,
-        get_roce_aux_efficiency_cores,
-    )
-
-    aux = get_roce_aux_efficiency_cores(vllm_config)
-    if aux is not None:
-        os.environ[ENV_ROCE_AUX_EFFICIENCY] = "1" if aux else "0"
-    pp_p2p = get_pp_sparknet_p2p(vllm_config)
-    if pp_p2p is not None:
-        os.environ[ENV_PP_SPARKNET_P2P] = "1" if pp_p2p else "0"
-
-
-def _is_aux_efficiency_enabled(vllm_config: object = None) -> bool:
-    """Default ``roce_aux_efficiency_cores`` to enabled unless explicitly set falsy."""
-    if vllm_config is not None:
-        from spark_ds41.cluster_features import get_roce_aux_efficiency_cores
-
-        explicit = get_roce_aux_efficiency_cores(vllm_config)
-        if explicit is not None:
-            return explicit
-    raw = os.environ.get(ENV_ROCE_AUX_EFFICIENCY, "").strip().lower()
-    if not raw:
-        return True
-    return raw not in _FALSY
-
-
-def _is_pp_p2p_enabled(pp_proxy_spec: str, vllm_config: object = None) -> bool:
-    if pp_proxy_spec and pp_proxy_spec.lower() != "none":
-        return True
-    if vllm_config is not None:
-        from spark_ds41.cluster_features import get_pp_sparknet_p2p
-
-        explicit = get_pp_sparknet_p2p(vllm_config)
-        if explicit is not None:
-            return explicit
-    return os.environ.get(ENV_PP_SPARKNET_P2P, "").strip().lower() in _TRUTHY
 
 
 def _configure_omp_environment(
@@ -393,8 +342,6 @@ def partition_cpu_affinity(
     allowed: Set[int] | None = None,
     sysfs_root: str | os.PathLike[str] = "/sys/devices/system/cpu",
     proxy_cpu_spec: str | None = None,
-    pp_proxy_cpu_spec: str | None = None,
-    vllm_config: object = None,
 ) -> CpuAffinityPlan:
     """Compute a deterministic, non-overlapping CPU core partition across roles."""
     allowed_set = (
@@ -417,18 +364,12 @@ def partition_cpu_affinity(
         proxy_spec_explicit = True
         proxy_spec = proxy_cpu_spec.strip()
 
-    if pp_proxy_cpu_spec is None:
-        pp_spec = os.environ.get(ENV_SPARKNET_PP_PROXY_CPU, "").strip()
-    else:
-        pp_spec = pp_proxy_cpu_spec.strip()
-    pp_enabled = _is_pp_p2p_enabled(pp_spec, vllm_config=vllm_config)
-
     # Single-node local mode (`tp1`: `NCCL_IB_DISABLE=1` and `SPARKNET_ROCE_PROXY_CPU`
     # stripped, or explicit `SPARKNET_ROCE_PROXY_CPU=none`): no RoCE proxy exists,
     # so do not waste prime CPU 19 on an empty `proxy_cpus` slot.
     ib_disabled = os.environ.get("NCCL_IB_DISABLE", "").strip() == "1"
     no_tp_proxy = proxy_spec.lower() == "none" or (
-        not proxy_spec_explicit and ib_disabled and not pp_enabled
+        not proxy_spec_explicit and ib_disabled
     )
 
     if no_tp_proxy:
@@ -485,9 +426,7 @@ def partition_cpu_affinity(
         or efficiency_cpus
     )
 
-    use_eff_aux = _is_aux_efficiency_enabled(vllm_config=vllm_config)
     cluster0_fast_cpus: tuple[int, ...] = ()
-    pp_proxy_cpus: tuple[int, ...] = ()
     mesh_worker_cpus: tuple[int, ...] = ()
     mesh_relay_cpus: tuple[int, ...] = ()
     engram_cpus: tuple[int, ...] = ()
@@ -498,25 +437,6 @@ def partition_cpu_affinity(
         worker_main_cpus = (remaining_fast[-1],)
         engine_core_cpus = (remaining_fast[-2],)
         pool_below_ec = remaining_fast[:-2]
-
-        # Optional dedicated Cluster-1 X925 core for PP=2 `sparknet-p2p` (CPU 16 on GB10).
-        if pp_enabled and len(pool_below_ec) >= 2:
-            explicit_pp: list[int] = []
-            if pp_spec and pp_spec.lower() not in _SYMBOLIC_PROXY_VALUES and pp_spec.lower() != "none":
-                with contextlib.suppress(ValueError):
-                    parsed_pp = [
-                        c
-                        for c in parse_cpu_list(pp_spec)
-                        if c in pool_below_ec or c in ordered_allowed
-                    ]
-                    if parsed_pp:
-                        explicit_pp = [parsed_pp[-1]]
-            if explicit_pp:
-                pp_proxy_cpus = (explicit_pp[0],)
-                pool_below_ec = tuple(c for c in pool_below_ec if c != explicit_pp[0])
-            else:
-                pp_proxy_cpus = (pool_below_ec[-1],)
-                pool_below_ec = pool_below_ec[:-1]
 
         # Separate remaining Cluster-1 fast cores (e.g. 15..16) from Cluster-0 fast
         # cores (5..9) using L3 sibling topology when available, or a balanced half
@@ -539,7 +459,7 @@ def partition_cpu_affinity(
             cluster0_fast_cpus = pool_below_ec
 
         # Dedicated Cluster-1 X925 core for DirectMesh async collective worker
-        # (`sparknet-mesh`, CPU 16 on GB10 when PP=2 is off) and relay thread
+        # (`sparknet-mesh`, CPU 16 on GB10) and relay thread
         # (`sparknet-relay`, CPU 15 on GB10; parked at 0% CPU during decode).
         if len(cluster1_extra) >= 2:
             mesh_worker_cpus = (cluster1_extra[-1],)
@@ -557,7 +477,7 @@ def partition_cpu_affinity(
                 else mesh_worker_cpus
             )
 
-        if use_eff_aux and aux_eff_cpus:
+        if aux_eff_cpus:
             # Multi-node GB10 (`--cpuset-cpus=0-9,15-19` or `0-19`):
             # - ipc_cpus -> dedicated Cluster-1 X925 (15,), sharing the 16 MiB L3
             #   with Worker_TP* (18) and EngineCore (17) for WorkerAsyncOutp & ZMQbg/IO
@@ -581,7 +501,7 @@ def partition_cpu_affinity(
             else:
                 engram_cpus = cluster0_fast_cpus[:1]
                 api_server_cpus = cluster1_extra or cluster0_fast_cpus
-        elif use_eff_aux and not aux_eff_cpus and len(cluster0_fast_cpus) >= 3:
+        elif len(cluster0_fast_cpus) >= 3:
             # Fast-only container (`tp1` or `--cpuset-cpus=5-9,15-19`):
             # Keep Cluster 1's 16 MiB L3 isolated for serving (`worker_main`,
             # `engine_core`, `proxy`, and `ipc_cpus` on spare Cluster-1 core 15) and
@@ -599,45 +519,44 @@ def partition_cpu_affinity(
             if cluster1_extra:
                 ipc_cpus = (cluster1_extra[0],)
         else:
-            # Explicit `VLLM_ROCE_AUX_EFFICIENCY_CORES=0` legacy layout:
+            # Fast-only container with one or two Cluster-0 X925 cores:
             worker_aux_cpus = cluster0_fast_cpus
             engram_cpus = cluster0_fast_cpus[:1] if cluster0_fast_cpus else worker_aux_cpus[:1]
-            api_fast = cluster1_extra or cluster0_fast_cpus[-1:]
-            api_server_cpus = tuple(sorted(set(bg_eff_cpus) | set(api_fast)))
+            api_server_cpus = tuple(sorted(cluster1_extra or cluster0_fast_cpus[-1:]))
     elif n_rem == 4:
         worker_main_cpus = (remaining_fast[-1],)
         engine_core_cpus = (remaining_fast[-2],)
-        worker_aux_cpus = tuple(aux_eff_cpus) if (use_eff_aux and aux_eff_cpus) else (remaining_fast[0],)
+        worker_aux_cpus = tuple(aux_eff_cpus) if aux_eff_cpus else (remaining_fast[0],)
         engram_cpus = (remaining_fast[0],)
         api_server_cpus = (
             (remaining_fast[1], remaining_fast[2])
-            if (use_eff_aux and aux_eff_cpus)
-            else tuple(sorted(set(bg_eff_cpus) | {remaining_fast[-3]}))
+            if aux_eff_cpus
+            else (remaining_fast[-3],)
         )
     elif n_rem == 3:
         worker_main_cpus = (remaining_fast[-1],)
         engine_core_cpus = (remaining_fast[-2],)
-        worker_aux_cpus = tuple(aux_eff_cpus) if (use_eff_aux and aux_eff_cpus) else (remaining_fast[0],)
+        worker_aux_cpus = tuple(aux_eff_cpus) if aux_eff_cpus else (remaining_fast[0],)
         engram_cpus = (remaining_fast[0],)
         api_server_cpus = (
             tuple(bg_eff_cpus)
             if bg_eff_cpus
-            else ((remaining_fast[0],) if (use_eff_aux and aux_eff_cpus) else (remaining_fast[-2],))
+            else ((remaining_fast[0],) if aux_eff_cpus else (remaining_fast[-2],))
         )
     elif n_rem == 2:
         worker_main_cpus = (remaining_fast[-1],)
-        worker_aux_cpus = tuple(aux_eff_cpus) if (use_eff_aux and aux_eff_cpus) else (remaining_fast[0],)
+        worker_aux_cpus = tuple(aux_eff_cpus) if aux_eff_cpus else (remaining_fast[0],)
         engram_cpus = (remaining_fast[0],)
         engine_core_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else (remaining_fast[0],)
         api_server_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else (remaining_fast[0],)
     else:
         worker_main_cpus = remaining_fast
-        worker_aux_cpus = tuple(aux_eff_cpus) if (use_eff_aux and aux_eff_cpus) else remaining_fast
+        worker_aux_cpus = tuple(aux_eff_cpus) if aux_eff_cpus else remaining_fast
         engram_cpus = remaining_fast[:1]
         engine_core_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else remaining_fast
         api_server_cpus = tuple(bg_eff_cpus) if bg_eff_cpus else remaining_fast
 
-    reserved_rt = set(proxy_cpus) | set(pp_proxy_cpus) | set(engine_core_cpus)
+    reserved_rt = set(proxy_cpus) | set(engine_core_cpus)
     compile_fast = tuple(c for c in fast_cpus if c not in reserved_rt)
     compile_cpus = compile_fast or worker_main_cpus or fast_cpus
 
@@ -652,7 +571,6 @@ def partition_cpu_affinity(
         api_server_cpus=api_server_cpus,
         aux_efficiency_cpus=tuple(aux_eff_cpus),
         cluster0_fast_cpus=tuple(cluster0_fast_cpus),
-        pp_proxy_cpus=pp_proxy_cpus,
         nccl_proxy_cpus=nccl_proxy_cpus,
         engram_cpus=engram_cpus,
         compile_cpus=compile_cpus,
@@ -662,10 +580,6 @@ def partition_cpu_affinity(
     )
 
 
-def is_affinity_enabled() -> bool:
-    return os.environ.get(ENV_ROCE_CPU_AFFINITY, "1").strip().lower() not in _FALSY
-
-
 def configure_worker_cpu_affinity(
     local_rank: int = 0,
     sysfs_root: str | os.PathLike[str] = "/sys/devices/system/cpu",
@@ -673,24 +587,18 @@ def configure_worker_cpu_affinity(
 ) -> CpuAffinityPlan | None:
     """Prepare worker CPU environment variables and temporary background-thread
     affinity mask right before distributed/communicator initialization."""
-    del local_rank
-    if vllm_config is not None:
-        configure_from_vllm_config(vllm_config)
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    del local_rank, vllm_config
+    if not hasattr(os, "sched_setaffinity"):
         return None
     get_container_cpuset(record_env=True)
     _configure_omp_environment()
-    plan = partition_cpu_affinity(sysfs_root=sysfs_root, vllm_config=vllm_config)
+    plan = partition_cpu_affinity(sysfs_root=sysfs_root)
     if not plan.fast_cpus:
         return None
 
     raw_proxy = os.environ.get(ENV_SPARKNET_PROXY_CPU, "").strip()
     if raw_proxy.lower() in _SYMBOLIC_PROXY_VALUES and plan.proxy_cpus:
         os.environ[ENV_SPARKNET_PROXY_CPU] = format_cpu_list(plan.proxy_cpus)
-
-    raw_pp_proxy = os.environ.get(ENV_SPARKNET_PP_PROXY_CPU, "").strip()
-    if raw_pp_proxy.lower() in _SYMBOLIC_PROXY_VALUES and plan.pp_proxy_cpus:
-        os.environ[ENV_SPARKNET_PP_PROXY_CPU] = format_cpu_list(plan.pp_proxy_cpus)
 
     raw_mesh_worker = os.environ.get(ENV_SPARKNET_MESH_WORKER_CPU, "").strip()
     if raw_mesh_worker.lower() in _SYMBOLIC_PROXY_VALUES and plan.mesh_worker_cpus:
@@ -726,7 +634,7 @@ def promote_worker_main_for_startup(
     """Place the worker main thread onto fast Cortex-X925 `compile_cpus` after
     distributed init so model construction, 100+ GB weight loading, and TileLang
     kernel preparation run on P-cores rather than efficiency cores or a single core."""
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    if not hasattr(os, "sched_setaffinity"):
         return ()
     if plan is None:
         plan = partition_cpu_affinity(sysfs_root=sysfs_root)
@@ -743,16 +651,22 @@ def promote_worker_main_for_startup(
     return target
 
 
+def compile_process_cpus(plan: CpuAffinityPlan) -> tuple[int, ...]:
+    """Every core but the RDMA proxy's: the fast ones, and the slow ones that serving
+    keeps for helper threads, which are idle while kernels compile."""
+    fast = plan.compile_cpus or plan.fast_cpus
+    return tuple(sorted({*fast, *plan.worker_aux_cpus})) if fast else ()
+
+
 def widen_compile_process_affinity(
     *,
     sysfs_root: str | os.PathLike[str] = "/sys/devices/system/cpu",
 ) -> tuple[int, ...]:
     """Ensure a spawned TileLang / C++ compiler worker process can schedule across
-    all non-proxy fast `compile_cpus` even if spawned from a narrowed parent thread."""
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    all `compile_process_cpus` even if spawned from a narrowed parent thread."""
+    if not hasattr(os, "sched_setaffinity"):
         return ()
-    plan = partition_cpu_affinity(sysfs_root=sysfs_root)
-    target = plan.compile_cpus or plan.fast_cpus
+    target = compile_process_cpus(partition_cpu_affinity(sysfs_root=sysfs_root))
     if target:
         _configure_omp_environment(min(8, len(target)))
         with contextlib.suppress(OSError):
@@ -768,8 +682,8 @@ def pin_current_thread_for_worker_helper(
     sysfs_root: str | os.PathLike[str] = "/sys/devices/system/cpu",
 ) -> tuple[int, ...]:
     """Pin a lazily spawned worker background thread (e.g. `roce-lease-watcher`,
-    `ds41-expert-disk-writer`, `engram-timeline`) off `worker_main_cpus`."""
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    `ds41-expert-disk-writer`) off `worker_main_cpus`."""
+    if not hasattr(os, "sched_setaffinity"):
         return ()
     plan = partition_cpu_affinity(sysfs_root=sysfs_root)
     if comm.startswith(_EXPERT_WRITER_PREFIX) and len(plan.cluster0_fast_cpus) >= 2:
@@ -791,14 +705,14 @@ def apply_worker_thread_affinity(
     main_tid: int | None = None,
     startup_phase: bool = False,
 ) -> dict[str, tuple[int, ...]]:
-    """Pin the worker main thread, sparknet TP/PP proxies, NCCL proxy threads,
+    """Pin the worker main thread, sparknet proxy, NCCL proxy threads,
     `engram-reader`, and auxiliary worker threads to their disjoint core partitions.
 
     When `startup_phase=True` (right after `load_model` and before `_prepare_kernels`),
     background threads are placed immediately while `main_tid` stays on `compile_cpus`
     until kernel compilation completes.
     """
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    if not hasattr(os, "sched_setaffinity"):
         return {}
     if plan is None:
         plan = partition_cpu_affinity(sysfs_root=sysfs_root)
@@ -818,7 +732,6 @@ def apply_worker_thread_affinity(
     aux_target = plan.worker_aux_cpus
     ipc_target = plan.ipc_cpus or aux_target
     nccl_target = plan.nccl_proxy_cpus or aux_target
-    pp_proxy_target = plan.pp_proxy_cpus or plan.proxy_cpus or aux_target
     mesh_worker_target = plan.mesh_worker_cpus or plan.cluster0_fast_cpus[-1:] or aux_target
     mesh_relay_target = plan.mesh_relay_cpus or mesh_worker_target
     expert_writer_target = (
@@ -844,9 +757,6 @@ def apply_worker_thread_affinity(
             if comm == "sparknet-proxy":
                 target = plan.proxy_cpus or main_target
                 key = f"sparknet-proxy:{tid}"
-            elif comm == "sparknet-p2p":
-                target = pp_proxy_target
-                key = f"sparknet-p2p:{tid}"
             elif comm == "sparknet-mesh":
                 target = mesh_worker_target
                 key = f"sparknet-mesh:{tid}"
@@ -899,7 +809,7 @@ def apply_role_cpu_affinity(
 ) -> tuple[int, ...]:
     """Pin an `engine_core`, `api_server`, or `supervisor` process (and its threads)
     to its disjoint CPU core set and right-size PyTorch's intraop thread count."""
-    if not is_affinity_enabled() or not hasattr(os, "sched_setaffinity"):
+    if not hasattr(os, "sched_setaffinity"):
         return ()
     get_container_cpuset(record_env=True)
     _configure_omp_environment()
@@ -939,13 +849,12 @@ def apply_role_cpu_affinity(
     with contextlib.suppress(OSError):
         os.sched_setaffinity(0, target_set)
     logger.debug(
-        "Pinned %s (pid=%d) to CPUs %s (proxy=%s, pp_proxy=%s, worker_main=%s, "
+        "Pinned %s (pid=%d) to CPUs %s (proxy=%s, worker_main=%s, "
         "engram=%s, worker_aux=%s)",
         role,
         os.getpid(),
         format_cpu_list(target),
         format_cpu_list(plan.proxy_cpus),
-        format_cpu_list(plan.pp_proxy_cpus),
         format_cpu_list(plan.worker_main_cpus),
         format_cpu_list(plan.engram_cpus),
         format_cpu_list(plan.worker_aux_cpus),
@@ -957,10 +866,6 @@ __all__ = [
     "CpuAffinityPlan",
     "ENV_CONTAINER_CPUSET",
     "ENV_ENGRAM_CPU_AFFINITY",
-    "ENV_PP_SPARKNET_P2P",
-    "ENV_ROCE_AUX_EFFICIENCY",
-    "ENV_ROCE_CPU_AFFINITY",
-    "ENV_SPARKNET_PP_PROXY_CPU",
     "ENV_SPARKNET_PROXY_CPU",
     "apply_role_cpu_affinity",
     "apply_worker_thread_affinity",
@@ -968,7 +873,6 @@ __all__ = [
     "discover_cpu_topology",
     "format_cpu_list",
     "get_container_cpuset",
-    "is_affinity_enabled",
     "parse_cpu_list",
     "partition_cpu_affinity",
     "pin_current_thread_for_worker_helper",

@@ -85,23 +85,24 @@ def _is_finite_number(value: Any) -> bool:
 
 
 _DEFAULT_DEAD_ROWS_TAU = 0.30
-_DEFAULT_GCOUPLE_SCALE = 0.8
+# A sampled draft that shares the target's noise is drawn at the request's temperature
+# over this; the target still verifies at the request's own, so output is unchanged.
+COUPLED_DRAFT_DIVISOR = 2.0
 
 
 @dataclass(frozen=True, slots=True)
 class LiteSpeculativeConfig:
-    relax_acceptance: bool = True
     relax_top_k: int = 4
     relax_max_gap: float = 0.75
     think_relax_max_gap: float = 0.35
     anti_repeat_window: int = 512
     dead_rows_tau: float | None = _DEFAULT_DEAD_ROWS_TAU
-    gcouple_scale: float | None = _DEFAULT_GCOUPLE_SCALE
+    # The divisor for lite's requests; None drafts at their own temperature.
+    gcouple_scale: float | None = COUPLED_DRAFT_DIVISOR
 
 
 @dataclass(frozen=True, slots=True)
 class LiteMoEConfig:
-    enabled: bool = True
     anchor_top_k: int = 4
     draft_top_k: int = 3
     min_top_k: int = 2
@@ -187,7 +188,7 @@ def _parse_gcouple_scale_value(raw_gc: Any, field: str) -> float | None:
     if raw_gc is None or raw_gc is False:
         return None
     if raw_gc is True:
-        return _DEFAULT_GCOUPLE_SCALE
+        return COUPLED_DRAFT_DIVISOR
     if not _is_finite_number(raw_gc) or not (0.0 <= float(raw_gc) <= 2.0):
         raise ValueError(
             f"{field} must be a boolean, in [0, 2.0], or null, got {raw_gc!r}"
@@ -196,15 +197,17 @@ def _parse_gcouple_scale_value(raw_gc: Any, field: str) -> float | None:
     return None if gc_val == 0.0 else gc_val
 
 
+def _require_on(value: Any, name: str) -> None:
+    """What makes the lite model lite: a profile may name it, but not turn it off."""
+    if value is not True:
+        raise ValueError(f"{name} is part of the lite model and can't be {value!r}")
+
+
 def _parse_speculative(raw: Any) -> LiteSpeculativeConfig:
-    if raw is None:
-        return LiteSpeculativeConfig()
     if isinstance(raw, bool):
-        return LiteSpeculativeConfig(
-            relax_acceptance=raw,
-            dead_rows_tau=0.30 if raw else None,
-            gcouple_scale=0.8 if raw else None,
-        )
+        _require_on(raw, "lite.speculative")
+    if raw is None or raw is True:
+        return LiteSpeculativeConfig()
     if not isinstance(raw, Mapping):
         raise ValueError(
             f"lite.speculative must be a boolean or mapping, got {type(raw).__name__}"
@@ -215,11 +218,7 @@ def _parse_speculative(raw: Any) -> LiteSpeculativeConfig:
             f"lite.speculative has unsupported keys: {', '.join(unknown)}"
         )
     defaults = LiteSpeculativeConfig()
-    relax_acceptance = raw.get("relax_acceptance", defaults.relax_acceptance)
-    if not isinstance(relax_acceptance, bool):
-        raise ValueError(
-            f"lite.speculative.relax_acceptance must be a boolean, got {relax_acceptance!r}"
-        )
+    _require_on(raw.get("relax_acceptance", True), "lite.speculative.relax_acceptance")
     relax_top_k = raw.get("relax_top_k", defaults.relax_top_k)
     if not _is_int(relax_top_k) or not (2 <= relax_top_k <= 16):
         raise ValueError(
@@ -261,7 +260,6 @@ def _parse_speculative(raw: Any) -> LiteSpeculativeConfig:
         gcouple_scale = defaults.gcouple_scale
 
     return LiteSpeculativeConfig(
-        relax_acceptance=relax_acceptance,
         relax_top_k=int(relax_top_k),
         relax_max_gap=float(relax_max_gap),
         think_relax_max_gap=float(think_relax_max_gap),
@@ -272,10 +270,10 @@ def _parse_speculative(raw: Any) -> LiteSpeculativeConfig:
 
 
 def _parse_moe(raw: Any) -> LiteMoEConfig:
-    if raw is None:
-        return LiteMoEConfig()
     if isinstance(raw, bool):
-        return LiteMoEConfig(enabled=raw)
+        _require_on(raw, "lite.moe")
+    if raw is None or raw is True:
+        return LiteMoEConfig()
     if not isinstance(raw, Mapping):
         raise ValueError(
             f"lite.moe must be a boolean or mapping, got {type(raw).__name__}"
@@ -284,9 +282,7 @@ def _parse_moe(raw: Any) -> LiteMoEConfig:
     if unknown:
         raise ValueError(f"lite.moe has unsupported keys: {', '.join(unknown)}")
     defaults = LiteMoEConfig()
-    enabled = raw.get("enabled", defaults.enabled)
-    if not isinstance(enabled, bool):
-        raise ValueError(f"lite.moe.enabled must be a boolean, got {enabled!r}")
+    _require_on(raw.get("enabled", True), "lite.moe.enabled")
     anchor_top_k = raw.get("anchor_top_k", defaults.anchor_top_k)
     if not _is_int(anchor_top_k) or not (1 <= anchor_top_k <= 6):
         raise ValueError(
@@ -332,7 +328,6 @@ def _parse_moe(raw: Any) -> LiteMoEConfig:
             "lite.moe preserve_first_layers + preserve_last_layers must be <= 40"
         )
     return LiteMoEConfig(
-        enabled=enabled,
         anchor_top_k=int(anchor_top_k),
         draft_top_k=int(draft_top_k),
         min_top_k=int(min_top_k),

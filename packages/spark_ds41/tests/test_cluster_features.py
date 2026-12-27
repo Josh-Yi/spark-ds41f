@@ -9,8 +9,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from spark_ds41 import cluster_features
-from spark_ds41.scheduler import burst
-from spark_ds41.worker import cpu_affinity
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +20,15 @@ def _reset_cluster_features(monkeypatch: pytest.MonkeyPatch):
     cluster_features.configure_cluster_features(NS(additional_config={}))
 
 
-def test_full_additional_config_schema_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+def _served(additional_config=None, *, layers=40, async_scheduling=True):
+    return NS(
+        additional_config=additional_config or {},
+        model_config=NS(hf_text_config=NS(num_hidden_layers=layers)),
+        scheduler_config=NS(async_scheduling=async_scheduling),
+    )
+
+
+def test_full_additional_config_schema_resolution() -> None:
     cfg = NS(
         additional_config={
             "ced": {
@@ -31,13 +37,12 @@ def test_full_additional_config_schema_resolution(monkeypatch: pytest.MonkeyPatc
             },
             "dead_rows_tau": 0.2,
             "display_carveout_weights": False,
-            "roce_aux_efficiency_cores": True,
             "l2_prefetch": {
                 "enabled": True,
                 "wo_mb": 15,
                 "ffn_mb": 12,
                 "next_mb": 12,
-                "grid": 2,
+                "grid": 4,
                 "wo_bands": "17-32=10",
             },
             "scheduler": {
@@ -51,99 +56,74 @@ def test_full_additional_config_schema_resolution(monkeypatch: pytest.MonkeyPatc
                 "global_slots": 10120,
                 "static_slots": 0,
                 "cache_dir": "/cache/ds41_expert_slots",
-                "half_life": 32,
+                "half_life": 128,
                 "hotlist": "multidomain",
                 "hotlist_mode": "pure",
                 "lookahead": True,
                 "lookahead_cap": 2,
-                "lookahead_topk": 6,
+                "lookahead_topk": 4,
                 "lru_window_frac": 0.5,
                 "prefill_protect_rows": 24,
                 "offload_dspark": False,
                 "dspark_slots": 0,
             },
-            "pipeline_parallel": {
-                "sparknet_p2p": True,
-            },
             "sink": {
                 "enabled": True,
                 "rejection": True,
                 "column": 2455,
-                "threshold": 85000.0,
-                "max_retries": 4,
+                "threshold": 70000.0,
+                "max_retries": 3,
             },
         }
     )
 
-    # Env vars must NOT override structured additional_config.
-    monkeypatch.setenv("SPARK_DS41F_DSPARK_DEAD_ROWS_TAU", "0.0")
-    monkeypatch.setenv("VLLM_IDLE_BURST_COALESCE_MS", "0")
-    monkeypatch.setenv("VLLM_IDLE_BURST_QUIET_MS", "0")
-
     cluster_features.configure_cluster_features(cfg)
 
-    assert cluster_features.ced_prefix_extend_enabled(cfg) is True
-    assert cluster_features.ced_prefix_extend_enabled(NS(additional_config={})) is False
-    assert cluster_features.get_dead_rows_tau(cfg) == pytest.approx(0.2)
     assert cluster_features.get_display_carveout_weights(cfg) is False
-    assert cluster_features.get_roce_aux_efficiency_cores(cfg) is True
-    assert cluster_features.get_pp_sparknet_p2p(cfg) is True
-    assert os.environ[cpu_affinity.ENV_PP_SPARKNET_P2P] == "1"
-    assert os.environ["VLLM_LATE_ADMISSION_LAYER"] == "30"
     assert os.environ["VLLM_DS41_EXPERT_SLOTS"] == "240"
-
-    assert burst.idle_burst_coalesce_s() == pytest.approx(0.020)
-    assert burst.idle_burst_quiet_s() == pytest.approx(0.0004)
-    assert cluster_features.get_late_admission_layer(cfg) == 30
 
     eo = cluster_features.get_expert_offload_config(cfg)
     assert eo.enabled is True
     assert eo.slots == 240
-    assert eo.global_pool is True
     assert eo.global_slots == 10120
-    assert eo.static_slots == 0
     assert eo.cache_dir == "/cache/ds41_expert_slots"
-    assert eo.half_life == pytest.approx(32.0)
-    assert eo.hotlist == "multidomain"
-    assert eo.hotlist_mode == "pure"
-    assert eo.lookahead is True
-    assert eo.lookahead_cap == 2
-    assert eo.lookahead_topk == 6
-    assert eo.lru_window_frac == pytest.approx(0.5)
     assert eo.prefill_protect_rows == 24
     assert eo.offload_dspark is False
     assert eo.dspark_slots == 48  # 0 resolves to default minimum reserve 48 when unused
 
     fp = cluster_features.provenance_fingerprint(cfg)
-    assert '"dead_rows_tau":0.2' in fp
+    assert "dead_rows_tau" not in fp  # accepted from older profiles, and unused
     assert '"replay_window":2560' in fp
     assert '"sink":' in fp
 
-    sink_feat = cluster_features.get_sink_feature_config(cfg)
-    assert sink_feat == cluster_features.SinkFeatureConfig(
-        enabled=True,
-        rejection=True,
-        column=2455,
-        threshold=85000.0,
-        max_retries=4,
-    )
-    assert cluster_features.get_sink_feature_config(
-        NS(additional_config={})
-    ) == cluster_features.SinkFeatureConfig()
+
+def test_late_admission_runs_wherever_a_step_can_queue(monkeypatch) -> None:
+    for served, layer in (
+        (_served(), "30"),
+        (_served(async_scheduling=None), "30"),  # vLLM has not decided yet
+        (_served(async_scheduling=False), "-1"),
+        (_served(layers=30), "-1"),
+        (NS(additional_config={}), "-1"),
+    ):
+        monkeypatch.setenv("VLLM_LATE_ADMISSION_LAYER", "5")
+        cluster_features.configure_cluster_features(served)
+        assert os.environ["VLLM_LATE_ADMISSION_LAYER"] == layer
 
 
-def test_ced_prefix_extend_defaults_false_without_additional_config() -> None:
-    assert cluster_features.ced_prefix_extend_enabled(NS(additional_config={})) is False
-    assert cluster_features.ced_prefix_extend_enabled(None) is False
-    assert (
-        cluster_features.ced_prefix_extend_enabled(
-            NS(additional_config={"ced": {"prefix_extend": True}})
-        )
-        is True
-    )
+def test_a_former_setting_may_only_name_the_path_that_is_left() -> None:
+    refuse = cluster_features.refuse_other_paths
+    for add_cfg in ({}, {"ced": None}, {"ced": {}}, {"ced": {"prefix_extend": True}}):
+        refuse(NS(additional_config=add_cfg))
+    with pytest.raises(ValueError, match="prefill_layer_segments.enabled is False"):
+        refuse(_served({"scheduler": {"prefill_layer_segments": {"enabled": False}}}))
+    other = NS(additional_config={"ced": {"prefix_extend": False}})
+    with pytest.raises(ValueError, match="ced.prefix_extend is False"):
+        refuse(other)
+    with pytest.raises(ValueError, match="ced.prefix_extend is False"):
+        cluster_features.configure_cluster_features(other)
 
 
-def test_expert_offload_tp1_and_legacy_env_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expert_offload_on_one_spark_and_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
     tp1_cfg = NS(
         additional_config={
             "expert_offload": {
@@ -163,32 +143,33 @@ def test_expert_offload_tp1_and_legacy_env_fallback(monkeypatch: pytest.MonkeyPa
     assert eo_tp1.dspark_slots == 96
     assert os.environ["VLLM_DS41_EXPERT_SLOTS"] == "-1"
 
-    # Empty additional_config falls back to legacy env for 1209 compatibility / tests.
-    empty_cfg = NS(additional_config={})
-    cluster_features.configure_expert_offload(empty_cfg)
+    # A process that has no config at hand sees what it was configured with.
+    monkeypatch.setattr(cluster_features, "_ACTIVE_ADDITIONAL_CONFIG", None)
+    monkeypatch.setattr(cluster_features, "_current_vllm_config_or_none", lambda: None)
+    assert cluster_features.get_expert_offload_config() == eo_tp1
+
+    # Without the block every expert stays in memory, whatever the environment says.
     monkeypatch.setenv("VLLM_DS41_EXPERT_SLOTS", "108")
-    monkeypatch.setenv("VLLM_DS41_OFFLOAD_DSPARK", "1")
-    monkeypatch.setenv("VLLM_DS41_DSPARK_SLOTS", "64")
-    eo_env = cluster_features.get_expert_offload_config(empty_cfg)
-    assert eo_env.slots == 108
-    assert eo_env.offload_dspark is True
-    assert eo_env.dspark_slots == 64
+    resident = cluster_features.configure_expert_offload(NS(additional_config={}))
+    assert not resident.enabled
+    assert os.environ["VLLM_DS41_EXPERT_SLOTS"] == "0"
+    assert cluster_features.get_expert_offload_config() == resident
 
 
-def test_sink_secondary_gate_feature_config() -> None:
-    cfg = NS(
-        additional_config={
-            "sink": {
-                "enabled": True,
-                "threshold": 70000.0,
-                "low_threshold": 40000.0,
-                "bos_cos_threshold": 0.75,
-            }
-        }
-    )
-    assert cluster_features.get_sink_feature_config(cfg) == cluster_features.SinkFeatureConfig(
-        enabled=True,
-        threshold=70000.0,
-        low_threshold=40000.0,
-        bos_cos_threshold=0.75,
-    )
+def test_a_prefill_never_pauses_past_the_layer_that_picks_candidates() -> None:
+    def config(boundaries, **text_config):
+        return NS(
+            additional_config={
+                "scheduler": {"prefill_layer_segments": {"boundaries": boundaries}}
+            },
+            model_config=NS(hf_text_config=NS(**text_config)),
+        )
+
+    parse = cluster_features.get_prefill_layer_segments_config
+    assert parse(config([2, 14, 20])).boundaries == (2, 14, 20)
+    with pytest.raises(ValueError, match="past layer 20"):
+        parse(config([2, 14, 21]))
+    # The model says which layer that is.
+    assert parse(config([2, 24], candidate_source_layer_id=24)).boundaries == (2, 24)
+    with pytest.raises(ValueError, match="past layer 12"):
+        parse(config([2, 14], candidate_source_layer_id=12))

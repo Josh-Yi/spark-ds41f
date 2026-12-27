@@ -1,0 +1,19 @@
+{
+  "notes": "candidate-88 r8c without the vLLM routes that need no API key and that we do not use.",
+  "extends": {
+    "config": "experiments/2026-12-22-candidate-88-performance/tp4.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-23-site-api-key/upstreams.lock.json",
+    "container": {
+      "image": "spark-ds41f:exp-candidate-88-performance-r9e",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "981a142ee0e168f32645848d12772f8e8c2597273813a95d833da6c810857082",
+        "local.spark-ds41f.sparknet.tree": "e22b3d5abdb0c3450db6f468d8596b484216b8ee",
+        "local.spark-ds41f.tilelang.tree": "77ea965158e0df2ff571063cb1d108482a75c534",
+        "local.spark-ds41f.vllm.tree": "fb8434979336b6854fff82be8d2a24cb35b391c8",
+        "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217"
+      }
+    }
+  }
+}

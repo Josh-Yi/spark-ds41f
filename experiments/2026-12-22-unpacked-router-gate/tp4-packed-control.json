@@ -1,0 +1,6 @@
+{
+  "notes": "TP4 control on candidate-88 r6 with 12-bit packed router gate (VLLM_DS41_PACK_ROUTER_GATE=1).",
+  "extends": {
+    "config": "experiments/2026-12-22-unpacked-router-gate/packed-control/tp4.json"
+  }
+}

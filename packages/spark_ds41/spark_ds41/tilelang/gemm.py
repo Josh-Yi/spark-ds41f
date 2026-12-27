@@ -171,6 +171,8 @@ def _mxfp8_gemm(
     prod_regs: int = 0,
     cons_regs: int = 0,
     direct_roce_spec=None,
+    evict_first: bool = False,
+    shard_K: int = 0,
 ):
     """``C[M, N] = (A * SFA) @ (B * SFB)^T`` for MXFP8 ``A[M, K]``, ``B[N, K]``.
 
@@ -206,10 +208,17 @@ def _mxfp8_gemm(
     split-K decode rows give its prefill rows' bits. With ``round_shards``, each
     shard is rounded to ``out_dtype`` before widening back to FP32 and adding in
     shard order, matching rank-sharded outputs summed by ``rank_order_sum``.
+    ``shard_K`` gives every shard but the last that many columns and the last the
+    rest: the ranks of a TP shape whose last rank holds fewer groups.
 
     ``pdl_chain`` starts the kernel with ``pdl.chain()``: the decode tiles
     (``mxfp8_gemm_decode``), which compile without warp specialization, do; the
     warp-specialized prefill tiles do not.
+
+    ``evict_first`` gives the tile's 16-byte loads an evict-first L2 policy, so
+    weights a step reads once do not push out the data it reads again. For calls
+    of at most ``block_M`` rows: a wider call reads each weight tile once per
+    tile of rows and wants it kept.
     """
     assert K % block_K == 0 and block_K % 64 == 0, (
         "block_K must divide K and be a multiple of 64"
@@ -218,11 +227,20 @@ def _mxfp8_gemm(
     assert groups == 1 or (N % block_N == 0 and K % SF_WORD_K == 0), (
         "grouped tiles must not straddle a group"
     )
-    assert shards == 1 or (groups == 1 and (K // block_K) % shards == 0), (
-        "shards must split K into whole blocks"
-    )
+    if shard_K:
+        assert groups == 1 and shards > 1 and shard_K % block_K == 0, (
+            "shard_K must be whole blocks of an ungrouped, sharded projection"
+        )
+        assert (shards - 1) * shard_K < K < shards * shard_K, (
+            "shard_K leaves the last shard empty or no shorter than the others"
+        )
+    else:
+        assert shards == 1 or (groups == 1 and (K // block_K) % shards == 0), (
+            "shards must split K into whole blocks"
+        )
     assert not round_shards or shards > 1, "round_shards requires shards > 1"
     k_blocks = K // block_K
+    shard_blocks = shard_K // block_K if shard_K else k_blocks // shards
     M = T.dynamic("M")
     Mp = T.dynamic("Mp") if padded_rows else M
     in_dtype = T.float8_e4m3fn
@@ -249,12 +267,20 @@ def _mxfp8_gemm(
             roce_send_slot_offset,
             roce_stage_epilogue,
             roce_stage_pack_from_ptr,
+            staged_block_shift,
+            staged_ring_bytes,
+            staged_row_cols,
         )
 
         assert groups == 1 and shards == 1 and out_dtype == T.bfloat16
         assert block_N % 8 == 0
+        # A tile's columns belong to one block of a two-step all-reduce.
+        assert not direct_roce_spec.part_tiles or (
+            total_N == direct_roce_spec.row_tiles * 128 and 128 % block_N == 0
+        )
+        row_cols = staged_row_cols(direct_roce_spec, total_N)
         roce_header = render_direct_source(direct_roce_spec)
-        if pdl_chain and block_M == 16:
+        if evict_first:
             roce_header = _EVICT_FIRST_16B_HEADER + "\n" + roce_header
         packs_per_row = block_N // 8
         total_packs = block_M * packs_per_row
@@ -287,6 +313,9 @@ def _mxfp8_gemm(
                 tx = T.get_thread_binding()
                 seq = roce_read_seq(counters)
                 send_slot_off = roce_send_slot_offset(send_off, slot_bytes, seq)
+                block_shift = staged_block_shift(
+                    direct_roce_spec, M_live, bx * block_N
+                )
                 A_shared = T.alloc_shared((block_M, block_K), in_dtype)
                 B_shared = T.alloc_shared((block_N, block_K), in_dtype)
                 SFA_shared = T.alloc_shared((block_M, block_words), T.uint32)
@@ -378,10 +407,11 @@ def _mxfp8_gemm(
                                 region_base,
                                 send_slot_off,
                                 (
-                                    T.cast(row_g, T.int64) * total_N
+                                    T.cast(row_g, T.int64) * row_cols
                                     + T.cast(col_g, T.int64)
                                 )
-                                * 2,
+                                * 2
+                                + T.cast(block_shift, T.int64),
                             )
                 roce_stage_epilogue(
                     counters,
@@ -390,7 +420,7 @@ def _mxfp8_gemm(
                     stage_index,
                     rung_index,
                     grid_x * grid_y,
-                    M_live * total_N * 2,
+                    staged_ring_bytes(direct_roce_spec, M_live, total_N),
                     seq,
                     tx,
                 )
@@ -416,7 +446,7 @@ def _mxfp8_gemm(
                 T.annotate_consumer_reg_alloc(cons_regs)
             if pdl_chain:
                 pdl.chain()
-            if pdl_chain and block_M == 16:
+            if evict_first:
                 T.import_source(_EVICT_FIRST_16B_HEADER)
             # The group's activation columns and scale words.
             group = bx * block_N // N
@@ -508,7 +538,7 @@ def _mxfp8_gemm(
                     sf_b_granularity_k=SF_BLOCK,
                 )
                 if shards > 1:  # noqa: SIM102
-                    if (ko + 1) % (k_blocks // shards) == 0:
+                    if (ko + 1) % shard_blocks == 0:
                         for i, j in T.Parallel(block_M, block_N):
                             shard_val = (
                                 T.Cast(accum_dtype, T.Cast(out_dtype, C_local[i, j]))
@@ -516,11 +546,20 @@ def _mxfp8_gemm(
                                 else C_local[i, j]
                             )
                             C_total[i, j] = T.if_then_else(
-                                ko + 1 == k_blocks // shards,
+                                ko + 1 == shard_blocks,
                                 shard_val,
                                 C_total[i, j] + shard_val,
                             )
                         T.clear(C_local)
+            if shard_K > 0:
+                # The last shard ends with K, short of a full shard's block count.
+                for i, j in T.Parallel(block_M, block_N):
+                    last_val = (
+                        T.Cast(accum_dtype, T.Cast(out_dtype, C_local[i, j]))
+                        if round_shards
+                        else C_local[i, j]
+                    )
+                    C_total[i, j] = C_total[i, j] + last_val
             if shards > 1:
                 T.copy(C_total, C[by * block_M, bx * block_N])
             else:
@@ -631,8 +670,12 @@ def _mxfp8_gemm_decode(
     prod_regs: int = 0,
     cons_regs: int = 0,
     direct_roce_spec=None,
+    evict_first: bool = True,
 ):
-    """``_mxfp8_gemm``'s decode tiles: no warp specialization, on the PDL chain."""
+    """``_mxfp8_gemm``'s decode tiles: no warp specialization, on the PDL chain.
+
+    ``evict_first=False`` is for a tile that serves more than ``block_M`` rows
+    (``repeated_tiles``)."""
     return _mxfp8_gemm(
         N,
         K,
@@ -649,6 +692,7 @@ def _mxfp8_gemm_decode(
         pdl_chain=True,
         tile_contiguous=tile_contiguous,
         round_shards=round_shards,
+        evict_first=evict_first,
     )
 
 
@@ -664,6 +708,7 @@ def _mxfp8_gemm_decode_roce(
     padded_rows: bool = True,
     swizzle_panel: int = 0,
     tile_contiguous: bool = False,
+    evict_first: bool = True,
 ):
     """``_mxfp8_gemm_decode`` with direct-to-SparkNet RDMA staging epilogue."""
     return _mxfp8_gemm(
@@ -682,6 +727,7 @@ def _mxfp8_gemm_decode_roce(
         pdl_chain=True,
         tile_contiguous=tile_contiguous,
         direct_roce_spec=direct_roce_spec,
+        evict_first=evict_first,
     )
 
 
@@ -3242,7 +3288,9 @@ DECODE_FP8_CONFIGS: dict[tuple[int, ...], dict[int, dict]] = {
         48: dict(block_N=32, block_K=256, num_stages=4, threads=128),
         64: dict(block_N=32, block_K=256, num_stages=4, threads=128),
     },
-    # TP4 shared expert: gate/up and down.
+    # TP4 shared expert: gate/up and down. M=32 stays at block_K=256 (~49.5 KiB SMEM),
+    # chosen to share SMs with the 2-stage decode_w13_1bit_m1, which now runs only at
+    # one row.
     (1152, 5120): {
         16: dict(block_N=32, block_K=256, num_stages=3),
         32: dict(block_N=32, block_K=256, num_stages=3),
@@ -3582,6 +3630,28 @@ def decode_tile_rows(rows: int, wide: dict[int, int] | None = None) -> int:
     )
 
 
+def two_step_tile_rows(rows: int, wide: dict[int, int] | None = None) -> int:
+    """``decode_tile_rows`` for a two-step all-reduce, whose rows stay on decode tiles
+    past the one-step bound: pick the shortest wide tile that takes no more row tiles
+    than the widest (two 96-row tiles for 129..192 rows, three 128-row tiles at 384)."""
+    if rows > 128 and wide:
+        tiles = sorted(set(wide.values()))
+        least = min(-(-rows // tile) for tile in tiles)
+        return next(tile for tile in tiles if -(-rows // tile) == least)
+    return decode_tile_rows(rows, wide)
+
+
+def repeated_tiles(wide: dict[int, int], decode_rows: int) -> set[int]:
+    """Heights of the decode tiles that also serve calls taller than themselves, for
+    a layer whose decode tiles run to ``decode_rows`` rows. Such a call reads the
+    whole weight once per tile of rows."""
+    return {
+        tile
+        for rows in range(DECODE_ROWS + 1, decode_rows + 1)
+        if (tile := decode_tile_rows(rows, wide)) < rows
+    }
+
+
 def fp8_decode_config(
     N: int, K: int, block_M: int = DECODE_ROWS, groups: int = 1
 ) -> dict:
@@ -3604,7 +3674,7 @@ PREFILL_FP8_CONFIGS: dict[tuple[int, int], dict] = {
     (1792, 5120): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=4),
     (8192, 1280): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=0),
     (5120, 2048): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=0),
-    (1152, 5120): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=8),
+    (1152, 5120): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=0, prod_regs=32, cons_regs=224),
     (5120, 576): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=0),
     (1536, 5120): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=0),
     (4096, 1280): dict(block_M=128, block_N=128, block_K=64, num_stages=4, threads=256, swizzle_panel=8),

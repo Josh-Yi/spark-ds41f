@@ -235,6 +235,11 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
     _direct_roce_handle = None
     _direct_roce_fired: bool = False
     _is_zero_shard: bool = False
+    # Whether some rank holds no part of this layer's experts (one of the seven on
+    # TP7). It takes part in the sequence-parallel exchange with zeros, slice by slice,
+    # and cannot run the banded one; the others must then not run it either, or the
+    # ranks wait for different collectives.
+    _some_rank_has_no_experts: bool = False
     _slot_cache = None
     _next_lookahead = None
 
@@ -259,6 +264,9 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
         moe = _kernels()
         w13, w2 = layer.w13_weight, layer.w2_weight  # [E, 2I, H/2], [E, H, I/2]
         slot_cfg = getattr(layer, "slot_cache_config", None)
+        self._some_rank_has_no_experts = bool(
+            getattr(layer, "_some_rank_has_no_experts", False)
+        )
         real_inter = getattr(layer, "_real_intermediate_size", None)
         padded_inter = int(w2.shape[2] * 2)
         if real_inter is not None and 0 <= int(real_inter) < padded_inter:
@@ -347,7 +355,7 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
         max_rows = getattr(router, "max_rows", None)
         if max_rows is None:
             max_rows = getattr(layer, "_router_max_rows", None)
-        global_pool = slot_cfg.get("global_pool") if slot_cfg is not None else None
+        global_pool = slot_cfg["global_pool"] if slot_cfg is not None else None
         try:
             from vllm.distributed import get_tensor_model_parallel_world_size
 
@@ -356,11 +364,7 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             tp_world_size = None
         plan_kw = (
             {
-                "num_slots": int(
-                    global_pool.total_slots
-                    if global_pool is not None
-                    else slot_cfg["num_slots"]
-                ),
+                "num_slots": int(global_pool.total_slots),
                 "slot_map": True,
             }
             if slot_cfg is not None
@@ -384,10 +388,8 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
         )
         if slot_cfg is not None:
             from spark_ds41.expert_slots import (
-                PACK_HEADER_BYTES,
                 ExpertDiskCache,
                 ExpertPackMeta,
-                ExpertSlotCache,
                 rank_experts_by_router_bias,
             )
 
@@ -401,165 +403,85 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 if router_bias is None:
                     router_bias = getattr(layer, "e_score_correction_bias", None)
             disk_cache = slot_cfg.get("disk_cache")
-            if global_pool is not None:
-                init_exps = slot_cfg.get("initial_experts")
-                init_cnt = int(slot_cfg.get("initial_slot_count", 0))
-                if init_exps is None and router_bias is not None and init_cnt > 0:
-                    init_exps = rank_experts_by_router_bias(router_bias)[:init_cnt]
-                own_disk_cache = disk_cache is None
-                if own_disk_cache:
-                    disk_cache = ExpertDiskCache(pack_path.parent)
-                was_cpu = w13.device.type == "cpu"
-                self._slot_cache = disk_cache.build_or_load_pooled_layer(
-                    global_pool,
-                    str(pack_path),
-                    meta,
-                    self._plan,
-                    w13,
-                    layer.w13_weight_scale,
-                    w2,
-                    layer.w2_weight_scale,
-                    initial_experts=init_exps,
-                    initial_slot_count=init_cnt,
-                    nowait_decode=bool(slot_cfg.get("nowait_decode", False)),
-                    checkpoint_key=str(slot_cfg.get("checkpoint_key", "")),
-                    spot_check_seed=slot_cfg.get("spot_check_seed"),
-                    background_write=bool(
-                        slot_cfg.get("background_write", not own_disk_cache)
-                    ),
-                )
-                del w13, w2
-                if own_disk_cache:
-                    disk_cache.loading_done()
-
-                def _bind_pooled_slot_params() -> None:
-                    replace_parameter(layer, "w13_weight", self._slot_cache.w13_tiles)
-                    replace_parameter(
-                        layer, "w13_weight_scale", self._slot_cache.w13_codes
-                    )
-                    replace_parameter(layer, "w2_weight", self._slot_cache.w2_tiles)
-                    replace_parameter(
-                        layer, "w2_weight_scale", self._slot_cache.w2_codes
-                    )
-                    self._tails = (
-                        self._slot_cache.w13_tails,
-                        self._slot_cache.w2_tails,
-                    )
-                    self._bases = (self._slot_cache.w13_base, self._slot_cache.w2_base)
-                    self._codes_2bit = (
-                        self._slot_cache.w13_exc_ptr,
-                        self._slot_cache.w2_exc_ptr,
-                    )
-                    self._narrow = (
-                        self._slot_cache.w13_exc_data,
-                        self._slot_cache.w2_exc_data,
-                    )
-                    self.quant_config._w1.scale = layer.w13_weight_scale
-                    self.quant_config._w2.scale = layer.w2_weight_scale
-
-                if global_pool._allocated:
-                    _bind_pooled_slot_params()
-                else:
-                    empty_u8 = torch.empty(
-                        (0,), dtype=torch.uint8, device=global_pool.device
-                    )
-                    replace_parameter(layer, "w13_weight", empty_u8)
-                    replace_parameter(layer, "w13_weight_scale", empty_u8)
-                    replace_parameter(layer, "w2_weight", empty_u8)
-                    replace_parameter(layer, "w2_weight_scale", empty_u8)
-                    self._tails = (None, None)
-                    self._bases = (None, None)
-                    self._codes_2bit = (None, None)
-                    self._narrow = (None, None)
-                    self.quant_config._w1.scale = layer.w13_weight_scale
-                    self.quant_config._w2.scale = layer.w2_weight_scale
-                    global_pool.add_on_allocated_callback(_bind_pooled_slot_params)
-                torch.cuda.empty_cache()
-                if was_cpu:
-                    import gc
-                    from spark_ds41.worker.mem_utils import trim_host_heap
-
-                    gc.collect()
-                    trim_host_heap()
-                return
-            is_legacy_headerless = (
-                pack_path.is_file()
-                and pack_path.stat().st_size == meta.num_experts * meta.expert_stride
-                and disk_cache is None
-                and not slot_cfg.get("spot_check", False)
+            init_exps = slot_cfg.get("initial_experts")
+            init_cnt = int(slot_cfg.get("initial_slot_count", 0))
+            if init_exps is None and router_bias is not None and init_cnt > 0:
+                init_exps = rank_experts_by_router_bias(router_bias)[:init_cnt]
+            own_disk_cache = disk_cache is None
+            if own_disk_cache:
+                disk_cache = ExpertDiskCache(pack_path.parent)
+            was_cpu = w13.device.type == "cpu"
+            self._slot_cache = disk_cache.build_or_load_pooled_layer(
+                global_pool,
+                str(pack_path),
+                meta,
+                self._plan,
+                w13,
+                layer.w13_weight_scale,
+                w2,
+                layer.w2_weight_scale,
+                initial_experts=init_exps,
+                initial_slot_count=init_cnt,
+                nowait_decode=bool(slot_cfg.get("nowait_decode", False)),
+                checkpoint_key=str(slot_cfg.get("checkpoint_key", "")),
+                spot_check_seed=slot_cfg.get("spot_check_seed"),
+                background_write=bool(
+                    slot_cfg.get("background_write", not own_disk_cache)
+                ),
             )
-            if is_legacy_headerless:
-                device = w13.device
-                del w13, w2
-                self._slot_cache = ExpertSlotCache(
-                    meta,
-                    pack_path,
-                    num_slots=int(slot_cfg["num_slots"]),
-                    static_slots=int(slot_cfg["static_slots"]),
-                    initial_experts=slot_cfg.get("initial_experts"),
-                    router_bias=router_bias,
-                    gate_weight=slot_cfg.get("gate_weight"),
-                    hotlist_counts=slot_cfg.get("hotlist_counts"),
-                    half_life_steps=float(slot_cfg.get("half_life_steps", 64.0)),
-                    prefill_protect_rows=int(slot_cfg.get("prefill_protect_rows", 24)),
-                    device=device,
+            del w13, w2
+            if own_disk_cache:
+                disk_cache.loading_done()
+
+            def _bind_pooled_slot_params() -> None:
+                replace_parameter(layer, "w13_weight", self._slot_cache.w13_tiles)
+                replace_parameter(
+                    layer, "w13_weight_scale", self._slot_cache.w13_codes
                 )
+                replace_parameter(layer, "w2_weight", self._slot_cache.w2_tiles)
+                replace_parameter(
+                    layer, "w2_weight_scale", self._slot_cache.w2_codes
+                )
+                self._tails = (
+                    self._slot_cache.w13_tails,
+                    self._slot_cache.w2_tails,
+                )
+                self._bases = (self._slot_cache.w13_base, self._slot_cache.w2_base)
+                self._codes_2bit = (
+                    self._slot_cache.w13_exc_ptr,
+                    self._slot_cache.w2_exc_ptr,
+                )
+                self._narrow = (
+                    self._slot_cache.w13_exc_data,
+                    self._slot_cache.w2_exc_data,
+                )
+                self.quant_config._w1.scale = layer.w13_weight_scale
+                self.quant_config._w2.scale = layer.w2_weight_scale
+
+            if global_pool._allocated:
+                _bind_pooled_slot_params()
             else:
-                own_disk_cache = disk_cache is None
-                if own_disk_cache:
-                    disk_cache = ExpertDiskCache(
-                        pack_path.parent,
-                        min_free_bytes=int(
-                            slot_cfg.get("min_free_bytes", 8 * (1 << 30))
-                        ),
-                        chunk_experts=int(slot_cfg.get("chunk_experts", 64)),
-                    )
-                self._slot_cache = disk_cache.build_or_load_layer(
-                    str(pack_path),
-                    meta,
-                    self._plan,
-                    w13,
-                    layer.w13_weight_scale,
-                    w2,
-                    layer.w2_weight_scale,
-                    num_slots=int(slot_cfg["num_slots"]),
-                    static_slots=int(slot_cfg["static_slots"]),
-                    initial_experts=slot_cfg.get("initial_experts"),
-                    router_bias=router_bias,
-                    gate_weight=slot_cfg.get("gate_weight"),
-                    hotlist_counts=slot_cfg.get("hotlist_counts"),
-                    half_life_steps=float(slot_cfg.get("half_life_steps", 64.0)),
-                    prefill_protect_rows=int(slot_cfg.get("prefill_protect_rows", 24)),
-                    device=w13.device,
-                    checkpoint_key=str(slot_cfg.get("checkpoint_key", "")),
-                    spot_check_seed=slot_cfg.get("spot_check_seed"),
-                    static_only_on_cached_start=bool(
-                        slot_cfg.get("static_only_on_cached_start", False)
-                    ),
-                    background_write=bool(
-                        slot_cfg.get("background_write", not own_disk_cache)
-                    ),
+                empty_u8 = torch.empty(
+                    (0,), dtype=torch.uint8, device=global_pool.device
                 )
-                del w13, w2
-                if own_disk_cache:
-                    disk_cache.loading_done()
-            replace_parameter(layer, "w13_weight", self._slot_cache.w13_tiles)
-            replace_parameter(layer, "w13_weight_scale", self._slot_cache.w13_codes)
-            replace_parameter(layer, "w2_weight", self._slot_cache.w2_tiles)
-            replace_parameter(layer, "w2_weight_scale", self._slot_cache.w2_codes)
-            self._tails = (self._slot_cache.w13_tails, self._slot_cache.w2_tails)
-            self._bases = (self._slot_cache.w13_base, self._slot_cache.w2_base)
-            self._codes_2bit = (
-                self._slot_cache.w13_exc_ptr,
-                self._slot_cache.w2_exc_ptr,
-            )
-            self._narrow = (
-                self._slot_cache.w13_exc_data,
-                self._slot_cache.w2_exc_data,
-            )
-            self.quant_config._w1.scale = layer.w13_weight_scale
-            self.quant_config._w2.scale = layer.w2_weight_scale
+                replace_parameter(layer, "w13_weight", empty_u8)
+                replace_parameter(layer, "w13_weight_scale", empty_u8)
+                replace_parameter(layer, "w2_weight", empty_u8)
+                replace_parameter(layer, "w2_weight_scale", empty_u8)
+                self._tails = (None, None)
+                self._bases = (None, None)
+                self._codes_2bit = (None, None)
+                self._narrow = (None, None)
+                self.quant_config._w1.scale = layer.w13_weight_scale
+                self.quant_config._w2.scale = layer.w2_weight_scale
+                global_pool.add_on_allocated_callback(_bind_pooled_slot_params)
             torch.cuda.empty_cache()
+            if was_cpu:
+                import gc
+                from spark_ds41.worker.mem_utils import trim_host_heap
+
+                gc.collect()
+                trim_host_heap()
             return
         # Tile-major copies replace the checkpoint layout, so each GEMM tile's
         # weights and scale codes are contiguous. A K that ends 64 past a multiple
@@ -805,7 +727,6 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 # vs multi-wave (combine_stripped -> project_reduce_scatter) depends
                 # on each rank's independent slot cache residency and can deadlock
                 # RoCE collective sequence numbers across TP ranks.
-                use_banded_slot = False
                 combine = slot_cache.run(
                     self._plan,
                     _provided_mxfp8(hidden_states),
@@ -816,27 +737,18 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                     shared,
                     next_lookahead=getattr(self, "_next_lookahead", None),
                     lookahead_hidden=hidden_states,
-                    allow_banded=use_banded_slot,
+                    allow_banded=False,
                     **({"direct_roce": direct_handle} if use_direct_roce else {}),
                 )
-                if use_banded_slot and hasattr(combine, "_sp_banded_direct"):
-                    run_band_slot = combine
-
-                    def _banded_combine_slot(start, stop, rows_out):
-                        raise RuntimeError(
-                            "banded deferred combine must run through project_exchange_banded"
-                        )
-
-                    _banded_combine_slot._sp_banded_run = run_band_slot
-                    _banded_combine_slot._sp_banded_count = bands_s
-                    combine = _banded_combine_slot
                 if use_direct_roce:
                     self._direct_roce_fired = True
         else:
             separate = bool(getattr(self, "separate_shared_reduce", False))
             use_banded = False
             bands = _kernels().default_moe_bands(int(output.shape[-1]))
-            if self.defer_combine:
+            if self.defer_combine and not getattr(
+                self, "_some_rank_has_no_experts", False
+            ):
                 from spark_ds41.model import sp_prefill
 
                 from spark_ds41.tilelang.moe import DECODE_1BIT_MAX_ROWS

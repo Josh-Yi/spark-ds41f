@@ -214,7 +214,7 @@ def expected_environment(cluster: dict, node: dict) -> dict[str, str]:
 
 
 def expected_command(cluster: dict, node: dict) -> list[str]:
-    command = list(cluster["serve_args"])
+    command = cluster_recipe.with_kv_identity(cluster)
     command.extend(
         [
             "--node-rank",
@@ -261,9 +261,11 @@ def environment_problems(
     """Changed, missing or extra variables in Config.Env.
 
     docker run adds the --env values to the image's Config.Env, so an entry the
-    profile does not set must be the image's own, with the image's value.
+    profile does not set must be the image's own, with the image's value. The API key is
+    left out, so no finding prints it; ``api_key_problems`` compares it.
     """
     actual_env = dict(item.partition("=")[::2] for item in actual)
+    actual_env.pop(API_KEY_ENV, None)
     image_env = dict(item.partition("=")[::2] for item in image or [])
     problems = [
         f"{node_name}: {key}={actual_env.get(key)!r}, expected {value!r}"
@@ -278,6 +280,31 @@ def environment_problems(
         else:
             problems.append(f"{node_name}: extra variable {key}={value!r}")
     return problems
+
+
+# What vLLM reads the API key from. An argument would be in its log and in ``ps``.
+API_KEY_ENV = "VLLM_API_KEY"
+# Runs the command after it with the API key read from standard input, so that no command
+# line on either machine holds the key.
+API_KEY_FROM_STDIN = ("sh", "-c", f'IFS= read -r {API_KEY_ENV} && export {API_KEY_ENV} && exec "$@"', "sh")
+
+
+def api_key_problems(node_name: str, actual: list[str], wanted: str) -> list[str]:
+    """Whether the running head asks for the key ``config/site.json`` sets; never its value."""
+    running = dict(item.partition("=")[::2] for item in actual).get(API_KEY_ENV, "")
+    if running == wanted:
+        return []
+    difference = ("accepts any API key, and set.server.api_key of {0} names one" if not running else
+                  "asks for an API key, and {0} sets none" if not wanted else
+                  "asks for another API key than set.server.api_key of {0}")
+    return [f"{node_name}: the server {difference.format(cluster_recipe.SITE_FILE)}; "
+            "the next `cluster start --replace` applies the file"]
+
+
+def api_answered(curl: subprocess.CompletedProcess) -> bool:
+    """Whether ``curl --fail --show-error`` reached the API. A server with an API key
+    refuses the probe, which has none, and is up."""
+    return curl.returncode == 0 or (curl.returncode == 22 and bool(re.search(r"\b401\b", curl.stderr or "")))
 
 
 def configured_cpuset(cluster: dict) -> str | None:
@@ -339,12 +366,16 @@ def cpuset_problems(
     return problems
 
 
-def rendered_docker_command(cluster: dict, node: dict) -> list[str]:
+def rendered_docker_command(cluster: dict, node: dict, with_api_key: bool = False) -> list[str]:
+    """``with_api_key`` names the variable alone on the head, the one rank with an API:
+    docker takes its value from the environment the command runs in."""
     container = cluster["container"]
     command = ["docker", "run", "-d", "--name", container["name"]]
     command.extend(container["docker_run_args"])
     for key, value in sorted(expected_environment(cluster, node).items()):
         command.extend(["--env", f"{key}={value}"])
+    if with_api_key and node["head"]:
+        command.extend(["--env", API_KEY_ENV])
     for bind in expected_binds(cluster):
         command.extend(["--volume", bind])
     command.append(container["image"])
@@ -375,18 +406,23 @@ def ssh_options() -> list[str]:
 
     A fresh connection between the Sparks takes about 0.3 s and a
     multiplexed call about 6 ms; a cluster start makes dozens of calls.
+    The keepalives end a call within a minute of its node losing power or its link:
+    without them ssh waits on the dead connection for good.
     """
     SSH_CONTROL_DIR.mkdir(mode=0o700, exist_ok=True)
     return [
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
         "-o", "ControlMaster=auto",
         "-o", f"ControlPath={SSH_CONTROL_DIR}/%C",
         "-o", "ControlPersist=120",
     ]
 
 
-def run_ssh(nodes: dict, node: dict, *command: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+def run_ssh(nodes: dict, node: dict, *command: str, timeout: float | None = None,
+            stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             "ssh",
@@ -394,6 +430,7 @@ def run_ssh(nodes: dict, node: dict, *command: str, timeout: float | None = None
             ssh_target(nodes, node),
             shlex.join(command),
         ],
+        input=stdin,
         timeout=timeout,
         text=True,
         stdout=subprocess.PIPE,
@@ -402,14 +439,32 @@ def run_ssh(nodes: dict, node: dict, *command: str, timeout: float | None = None
     )
 
 
+PROBE_TIMEOUT_SECONDS = 60
+
+
+def run_probe(nodes: dict, node: dict, *command: str,
+              timeout: float = PROBE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
+    """``run_ssh`` for a question that a healthy node answers at once. No answer in time
+    counts as an unreachable node (exit 255, ssh's own), so a hung Docker daemon cannot
+    hold the caller."""
+    try:
+        return run_ssh(nodes, node, *command, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, 255, "", f"no answer within {timeout:g}s")
+
+
 def remote_shell(nodes: dict, node: dict, script: str) -> subprocess.CompletedProcess[str]:
     return run_ssh(nodes, node, "bash", "-lc", script)
 
 
-def write_remote_file(nodes: dict, node: dict, path: str, text: str) -> subprocess.CompletedProcess[str]:
-    """Replace a file on a node atomically with the given text."""
+def write_remote_file(nodes: dict, node: dict, path: str, text: str,
+                      private: bool = False) -> subprocess.CompletedProcess[str]:
+    """Replace a file on a node atomically with the given text; ``private``: readable by
+    the node's user alone."""
     quoted = shlex.quote(path)
     script = f"cat > {quoted}.tmp && mv {quoted}.tmp {quoted}"
+    if private:
+        script = f"umask 077 && rm -f {quoted}.tmp && {script}"
     return subprocess.run(
         ["ssh", *ssh_options(), ssh_target(nodes, node), shlex.join(["bash", "-c", script])],
         input=text,

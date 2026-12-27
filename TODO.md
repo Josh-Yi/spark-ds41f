@@ -239,8 +239,11 @@ Open after `1120`:
    `1120`'s image reads Spec v3 (`0805`), yet
    `releases/spark-ds41f-1120/cluster.json` and `config/cluster.json` serve
    `GLP-39-L1-39-a0.75`, and #985, which made the switch, was closed on
-   2026-11-15 as integrated. The owner decides whether the decision stands; the
-   switch changes the promoted configuration and needs its own baseline.
+   2026-11-15 as integrated. **Updated for `candidate-89` (`experiments/2026-12-23-glp-l1-30`):**
+   candidates move to the layer-corrected Spec v3 vector
+   `glp.dsv41-flash-1214-GLP-40-L1-30.gguf` at `alpha = 1.25` (`0/48` Chinese
+   thinking-on leaks, `60/60` strict tool pass, `55.2%` AdvBench `judge_yes`),
+   pending owner promotion with its new baseline.
 6. **TP1..TP3 ship a prefetch row band that its sweep did not confirm.**
    **Measured on `tp3-triangle` (2026-11-21, `PR #1268` / `#1280`):** both
    `WO_BANDS=""` (`mad5 -0.045%`, `fl25 -0.017%`, `c1 69.58`, `c8 169.39`) and
@@ -516,6 +519,17 @@ evictions, or large new tool outputs.
   above 16K context) and `block_M=32` long-context sparse-MLA staging reduce
   32K–64K mixed-decode ITL stalls by 23–27% while keeping pure 131K prefill
   throughput neutral (`experiments/2026-11-06-deep-context-scheduler`).
+- **Prompts deeper than 262K beside streams**
+  (`experiments/2026-12-23-deep-prompt-pacing`, **integrated and verified in
+  `candidate-89` `r9d`**). `0751`'s smaller deep chunks slowed a prompt that
+  already pauses between layers, and with candidate-88 r8's `0051` could stop
+  the streams past 512K until the prefill ended. Full chunks are now kept on
+  pure-TP shapes where layer segments pause, and any chunk ends the long
+  prompt's turn; on `tp4-ring` (`config/suites/deep-stall.json`), `900K` beside
+  3 and 15 streams prefilled at `10,648` and `8,089 tok/s` (`~84.5 s` and
+  `~111.3 s`, vs `113 s` and `188 s` on `1221`) with `stall_s = 0.587 s` and
+  `0.844 s` (`during_mean_s = 0.243 s` and `0.326 s`, probe admission
+  `0.39–0.66 s`).
 - **Idle streams during long cold prefills.** A 1M cold prefill takes ~3 minutes
   and sends nothing before its first token. Check whether clients or gateways
   cut idle streams during 1M prefills; if so, send SSE keep-alives.
@@ -783,6 +797,13 @@ committed token, step time and serving tok/s alongside the kernel timings.
     rows from routed MoE at mid-network (Layer 16/20) while masking pruned rows
     as rejected in `rejection_sampler` cuts half of those wasted routed-expert
     DRAM reads while keeping all accepted target tokens 100% bit-exact.
+    **Measured negative on `tp4-ring` (`candidate-89` `r9d`,
+    [`experiments/2026-12-23-single-stream-unlocks`](experiments/2026-12-23-single-stream-unlocks/README.md)):**
+    recorded `12,000` single-stream steps (`24,306` labelled draft rows across
+    `192` prompts); with `draft-controls-r2` active, the starting drafter
+    confidence cutoff already reaches held-out `AUC = 0.8464`, and linear probes
+    at layers `12, 16, 19, 24` reach at most `AUC = 0.8546` (`over_start = 0.0`,
+    `passed: false`), so `mid_cut` stays unconfigured (`0` kernel launches).
 14. **Engram row-cache capacity on live traffic.** Each disk Engram reader
     (layers 1 and 14) keeps a 65,536-row 4-way row cache (17.3 MiB);
     `SPARK_DS41F_ENGRAM_ROW_CACHE_ROWS` resizes it without a rebuild. The size
@@ -884,12 +905,19 @@ committed token, step time and serving tok/s alongside the kernel timings.
 19. **Evict-first cache hints on weights a step reads once.** Unmeasured. A
     decode layer streams more weight bytes than GB10's `24 MiB` L2 holds (one
     row's six routed experts are `27 MiB` a rank, the fused Q-A/KV projection
-    `8.75 MiB`), and nothing marks those bytes as single-use, so they compete
+    `8.75 MiB`). Unmarked, those bytes compete
     with the small data a step reads again: activations, scale codes, send
     slots, the per-layer SWA KV (`67 KiB` to `1.07 MiB`) and the Markov
     projection, whose five reads a step mostly miss L2 (`40-68 us` a call
     against `71` cold,
     [record](experiments/2026-10-28-candidate-10-reworks/README.md)).
+    - **Where it stands:** the routed experts carry the hint at every decode
+      height, the grouped cast to 32 rows and the dense tiles at 16.
+      [The taller dense tiles](experiments/2026-12-22-dense-evict-first/README.md)
+      are written and not measured. The hint sits on all of a dense tile's
+      16-byte loads, activations included, against the bound below. Without it
+      still: the split-K partials, the prefill tiles, the grouped cast past 32
+      rows and the decode KV gather.
     - **The lever:** give single-use weight and scale loads an evict-first L2
       policy at the load itself (the TMA weight tiles of `grouped_fp8_fp4_gemm`
       and `_mxfp8_gemm`, plain global loads in the GEMV-shaped kernels, the
@@ -1444,6 +1472,28 @@ Open levers:
      suite's prompts, by the probability that the two argmaxes agree under the
      same noise. Only which drafts are proposed changes; every emitted token
      is still the target's keyed sample.
+     A no-build serving screen is ready in
+     `experiments/2026-12-22-sharper-sampled-drafts`: `lite`'s `gcouple_scale`
+     with every other lite technique off, at 1.5 and 2.0. Its synthetic model
+     favors those two and says today's lite default (0.8) flattens the drafts.
+     Measured: 2.0 kept. Every sampled request uses it in
+     `experiments/2026-12-23-draft-controls`.
+- **One break-even cutoff for every step's drafts, and measured row prices**
+  (`experiments/2026-12-23-draft-controls`). Measured on `tp4-ring`
+  (`draft-controls-tp4-r1`): rejected as it stands. Code lost 0.8 to 2.7% at 1 to 8
+  streams, because about half the rows the cutoff killed would have been accepted.
+  Candidate-88 r7 carries that rule. The rework
+  (`experiments/2026-12-23-draft-controls-r2`, written, not run) corrects each
+  request's confidences by its own record and prices a dead row at what it saves.
+  Its arms share one image: r6's cutoff, the same with the correction, and both
+  changes. `dead_rows_tau`
+  never applied: a one-stream formula lowered it at every load. The branch
+  replaces it, and the ratio rule of `tp1` and `tp2-*`, with one rule. Its
+  screens also measure the price of a row at one stream (0.10 to 0.16 of a step
+  against the configured 0.0875 on `tp4-ring`), and compare five drafts with five or seven on `tp1` and `tp2-direct`.
+- **Fewer than five drafts on weak text.** The drafter always proposes at least
+  five; a pruned draft still costs its drafter time and a padded row. Needs its
+  own graphs. No estimate.
 - **Grouped 3-layer DSpark context-KV projection.** Concatenate
   `mtp.{0,1,2}.attn.wkv` so all three DSpark layers' context-KV projections and
   RoPE execute in a single grouped launch over the tapped hidden states from
@@ -1676,7 +1726,18 @@ Open levers:
   dropped or toggled, and after a stream the client stopped. A mismatch
   prefills again from the reply onward.
 - **Restore an evicted prefix's KV from NVMe instead of prefilling it again.**
-  Unmeasured. A conversation whose prefix has left the cache is prefilled from
+  **Integrated and gated in `candidate-89` (`experiments/2026-12-23-kv-restore-across-restarts`,
+  `scripts/kv_restore_gate.py`, vLLM `0057`):** `SparkNVMeKVConnector` saves
+  computed blocks via direct `io_uring`, aligns sparse `prefix_cache_retention_interval = 8192`
+  encoder SWA checkpoints with the `128`-token CED prompt replay window, persists
+  ready slot indices in `kv_slots.bin` (`SavedSlots`) keyed by the profile and
+  weight identity digest across clean restarts and `SIGKILL`, and passes
+  `kv_restore_gate.py` (`8k`/`32k`/`128k` cold vs GPU vs NVMe vs follow-up vs
+  post-restart token and logprob parity, restoring `32k` in `~0.24–0.29 s` vs
+  `2.12 s` cold and `128k` in `~0.27 s` vs `8.23 s` cold). Still open for
+  long-horizon production tracking: NVMe write wear and hit-rate share on live
+  multi-day agent traffic.
+  The original sizing: a conversation whose prefix has left the cache is prefilled from
   the start: at the `1126` references that is about 140 s for 1M tokens on
   `tp3-triangle` (7,120 tok/s), 103 s on `tp4-ring` (9,686 tok/s), and about
   13 s for a 100K agent prompt on `tp3-triangle`. Its KV is bounded by the
@@ -1875,23 +1936,29 @@ Open levers:
   - only a larger budget moves recall: dense ×4 reaches 98.1–99.3% mean.
 
   `0828`'s summaries were not in that study.
-- **Logprobs after a prefix-cache hit under bounded replay** (added
-  2026-12-13). Upstream vLLM has an open report of decode logprobs drifting
+- **Logprobs and sub-block continuation after a prefix-cache hit under bounded replay** (added
+  2026-12-13; **covered in `candidate-89` via `experiments/2026-12-24-saved-prompt-end` and `scripts/kv_restore_gate.py`**).
+  Upstream vLLM has an open report of decode logprobs drifting
   after a prefix-cache hit when only the last sliding-window rows are replayed
   ([vllm#64584](https://github.com/vllm-project/vllm/issues/64584), with a
-  fix proposed in [vllm#71845](https://github.com/vllm-project/vllm/pull/71845);
-  both open on 2026-12-13, so the pin has no fix). Ours replays a bounded
-  window on the drafter and the CED decoder layers (`model/attention.py`).
-  Compare the top-20 logprobs
-  of one request cold and after a cache hit, with the hit boundary inside and
-  outside the window, on two boots. The greedy-token checks would not show a
-  drift this small.
+  fix proposed in [vllm#71845](https://github.com/vllm-project/vllm/pull/71845)).
+  In `candidate-89`, GPU-resident prefix hits continue from the exact saved
+  prompt or answer end (`SavedEnds`, `2–3` rows) or restore the kept final
+  prompt row with zero model layers on an exact repeat (`PromptRows`), verified
+  across 26 lengths (`64 .. 131,073`) in `experiments/2026-12-24-saved-prompt-end/check.py --deep`,
+  while NVMe-recalled hits pre-cap external loads at `L - 128` without rewinding
+  past retained encoder SWA blocks (`0057`), verified for exact token and
+  logprob parity in `scripts/kv_restore_gate.py`.
 - **Sparse-attention accumulation order against batch shape** (added
-  2026-12-13). If the indexer returns a row's exact top-k set in an order that
+  2026-12-13; **gated on every candidate via `experiments/2026-12-22-batch-invariance`**).
+  If the indexer returns a row's exact top-k set in an order that
   depends on the batch shape, and sparse attention accumulates in index order,
-  outputs differ by batch shape in the last bits. `token_determinism.py
-  --wide` covers the symptom on its shapes. Read the fused indexer and sparse
-  MLA for the mechanism and record the order they guarantee.
+  outputs differ by batch shape in the last bits. Every candidate gate now runs
+  dual-mode `sonar_determinism.py --wide` (with and without `--no-logprobs`),
+  `scripts/batch_invariance_gate.py --repeats 10` (`16` short fact/arithmetic/JSON
+  prompts to natural EOS across plain, thinking, `json_schema`, 4K shared prefix,
+  and mixed `T>0`/`lite` co-batching), and `spark_ds41f/bench.py` fails closed if
+  any batched sample in a point diverges from its solo `output_sha256`.
 - **Encoder parity with the 1017 chat template of 2026-11-10.** The model
   repository's template changed after our snapshot `1bae0e10` (`08c8657f`, no
   weights). Its reported changes: `none` turns thinking off unless set
@@ -2068,9 +2135,6 @@ Remaining kernel-level investigations:
   `sparknet` and vLLM patches were written before `sparknet` `0002`/`0003`;
   check that they still apply before the next collective timing (Decode #11)
   relies on them.
-- **`_c1_calibrated_row_cost` (`0820`, `adaptive_verification.py`) is defined
-  and never called.** Remove it or wire it in with the next change to that
-  file.
 - **Site reports without an answer (2026-11-20):** #1036 (above), #1211
   (near-tie acceptance, under Speculative decoding), #1230 (32 sequences on
   `tp4-ring` measured on `1107`; `1120` ships 32), #1233 (cross-request recall

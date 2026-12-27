@@ -21,7 +21,6 @@ shape on one image; a shape changes only its cabling and its memory sizing.
 | 3 | triangle | `tp3-triangle-4k` | 262,144 | 8 | 2.2 GiB | stock 4 KiB | not needed |
 | 3 | triangle | `tp3-triangle` | 1,048,576 | 16 | 4.91 GiB (+ 64 GiB NVMe) | 64 KiB | required |
 | 4 | ring | `tp4-ring` | 1,048,576 | 32 | 16.5 GiB (+ 64 GiB NVMe) | 64 KiB | required |
-| 4 | ring (PP=2, TP=2) | `pp2-tp2-ring` | 1,048,576 | 32 | 24.0 GiB (+ 64 GiB NVMe) | 64 KiB | required |
 
 A shape is qualified for the recipe's image when the recipe names its release
 benchmark (`benchmark_reference`); `cluster start` refuses an unqualified one
@@ -48,6 +47,12 @@ weights and full `1,048,576`-token context fit on one or two nodes (`1.5 GiB` GP
 `3.0 GiB` GPU KV/rank and `8` concurrent sequences on `tp2-direct` / `tp2-switched`),
 with `>= 4.0 GiB` `MemAvailable` headroom even on 4 KiB-page kernels (each shape's release
 benchmark in [manifests/benchmarks](../manifests/benchmarks/)).
+
+**Conversations saved on NVMe survive a restart.** The head keeps a list of them,
+`cache/ds41_kv_nvme/kv_slots.bin`, and the next start of the same image, model, adapter and
+settings goes on from it. Any difference in those starts empty, and so does
+`cluster start --empty-kv-cache`. Nothing has to be cleaned up after a crash, a lost file or a
+damaged one: every block is checked when it is read, and what fails the check is prefilled again.
 
 **The 4 KiB profile is the shortest path to a running service**: it needs no
 kernel change and no out-of-tree module. The 64 KiB profiles recover about
@@ -321,33 +326,65 @@ Two things about the kernel, for every shape:
   or page size, whatever they run.
 - **`7.0.0-1019` is the kernel this recipe is qualified on, not the only one that
   works.** A newer kernel is unqualified here, not known bad: the check for it is
-  a warning. Units that ship on a later kernel (`7.0.0-1025`, for example) can
-  install the pinned packages beside it; they are in `apt`, and installing them
-  removes nothing. The 64 KiB shapes also need the 64 KiB flavour and a memory
-  saver built for the kernel they boot.
+  a warning. The 64 KiB shapes also need the 64 KiB flavour and a memory saver
+  built for the kernel they boot.
+
+**The NVIDIA driver decides which 64 KiB kernel a node can use.** Ubuntu builds
+each kernel's NVIDIA modules for one driver. Check what is installed:
+
+```sh
+dpkg-query -W 'nvidia-kernel-common-*'
+```
+
+| Installed driver | 64 KiB kernel | Status here |
+| --- | --- | --- |
+| 580.178.04 | `7.0.0-1019-nvidia-64k` | qualified |
+| 580.196.07 | `7.0.0-1027-nvidia-64k` (or `7.0.0-1025-nvidia-64k` where it already runs) | not qualified; the memory saver for it has only been checked on GPUs at another site ([#1403](https://github.com/christopherowen/spark-ds41f/issues/1403)) |
+| any other | `7.0.0-1027-nvidia-64k` | update the node first (`sudo apt-get full-upgrade`), which installs 580.196.07 |
+
+Ubuntu's archive has carried only 580.196.07 since 2026-12-04, so a new unit gets the
+second row. An ordinary `apt full-upgrade` also moves a node from the first row to
+the second, and removes the `7.0.0-1019` kernels' NVIDIA modules on the way
+([recovery.md](recovery.md#an-update-replaced-the-nvidia-driver)). To keep
+580.178.04, hold it on every node before updating:
+
+```sh
+sudo apt-mark hold nvidia-kernel-common-580 nvidia-kernel-source-580-open
+```
+
+A held driver gets no security updates, so lift the hold (`apt-mark unhold`) when you
+move the cluster to the newer driver.
 
 Under Secure Boot, the signed modules of this stage and of
 [fan control](#fan-floor-control) need a signing key enrolled once per node, at
 a firmware screen during a reboot: plan for a keyboard and display, or a KVM, at
 each node that one time.
 
-The 64 KiB profiles run Ubuntu's `7.0.0-1019-nvidia-64k` kernel with NVIDIA
-580.178.04 and the memory saver, a patched, signed `nvidia-uvm` DKMS module
-that stops GPU page tables wasting whole 64 KiB pages. The exact package
-versions, driver and memory-saver revision are pinned in
-[config/kernel-trial.json](../config/kernel-trial.json), and `doctor --live`
-checks each against it. The repository checks these; installing them is
-yours to run, as root, with the service stopped:
+The 64 KiB profiles run one of those kernels with the memory saver, a patched,
+signed `nvidia-uvm` DKMS module that stops GPU page tables wasting whole 64 KiB
+pages. The exact package versions, drivers and memory-saver revision are pinned in
+[config/kernel-trial.json](../config/kernel-trial.json) (`archive_sets` holds the
+580.196.07 rows). The install scripts and `doctor --live` pick the row from the
+node's installed driver. The repository checks these; installing them is
+yours to run, as root, with the service stopped.
 
-1. **Kernel packages.** Install the five `7.0.0-1019-nvidia-64k` packages at
+The commands below use `$kernel`; set it to the kernel from the table:
+
+```sh
+kernel=7.0.0-1027-nvidia-64k    # or 7.0.0-1019-nvidia-64k with driver 580.178.04
+```
+
+1. **Kernel packages.** Install the five `$kernel` packages at
    the versions in `config/kernel-trial.json` (image, modules, headers,
    `linux-tools` for the CPU governor, and `linux-modules-nvidia-580-open`).
    The NVIDIA modules package carries the kernel version plus a packaging suffix
    (`+1`, `+2`, ...) that Ubuntu raises on a resync; install the archive's current
    one, which `doctor --live` accepts.
    Keep the 4 KiB kernel installed: it is the fallback. With fan control
-   installed, also run `sudo dkms autoinstall -k 7.0.0-1019-nvidia-64k` so
-   its module is built for the new kernel. The memory saver's [kernel guide](https://github.com/christopherowen/dgx-spark-memory-saver/blob/main/docs/kernel.md)
+   installed, also run `sudo dkms autoinstall -k "$kernel"` so
+   its module is built for the new kernel. `sudo scripts/install-64k-kernel` does all
+   of this and step 5, so it makes the 64 KiB kernel the default from the next
+   reboot, without a trial boot. The memory saver's [kernel guide](https://github.com/christopherowen/dgx-spark-memory-saver/blob/main/docs/kernel.md)
    lists the same steps.
 2. **Swap and memory policy.** Run
    `sudo scripts/configure-swap`. It adds a
@@ -361,8 +398,8 @@ yours to run, as root, with the service stopped:
    reboot or touch the running system.
 3. **Memory saver.** Run `scripts/install-memory-saver`
    from a clean checkout. It clones the memory saver at the revision pinned
-   in `config/kernel-trial.json`, then builds and installs DKMS 0.4.1 for the
-   64 KiB kernel. It signs with the key that dgx-spark-fan-control created
+   in `config/kernel-trial.json`, replaces an older registration, then builds and
+   installs the module for the node's 64 KiB kernel. It signs with the key that dgx-spark-fan-control created
    (`/root/.local/share/dgx-spark-fan-control/keys`) and refuses to run unless
    that key is enrolled in MOK. Without fan control, follow the memory
    saver's [DKMS guide](https://github.com/christopherowen/dgx-spark-memory-saver/blob/main/docs/dkms.md), which sets up your own
@@ -372,7 +409,7 @@ yours to run, as root, with the service stopped:
 
    ```sh
    uuid=$(findmnt -n -o UUID /)
-   sudo grub-reboot "gnulinux-advanced-$uuid>gnulinux-7.0.0-1019-nvidia-64k-advanced-$uuid"
+   sudo grub-reboot "gnulinux-advanced-$uuid>gnulinux-$kernel-advanced-$uuid"
    sudo reboot
    ```
 
@@ -383,7 +420,7 @@ yours to run, as root, with the service stopped:
 
    ```sh
    uuid=$(findmnt -n -o UUID /)
-   echo "GRUB_DEFAULT=\"gnulinux-advanced-$uuid>gnulinux-7.0.0-1019-nvidia-64k-advanced-$uuid\"" |
+   echo "GRUB_DEFAULT=\"gnulinux-advanced-$uuid>gnulinux-$kernel-advanced-$uuid\"" |
      sudo tee /etc/default/grub.d/zz-spark-kernel-trial.cfg
    sudo update-grub
    ```
@@ -398,13 +435,15 @@ cat /sys/module/nvidia_uvm/parameters/uvm_pack_sysmem_leaf_tables   # Y
 swapon --show                                                    # /swap-64k.img
 ```
 
-Then from the head node, `bin/spark doctor --live` must show no kernel or
-memory-saver findings, and no `nodes differ` line.
+Then from the head node, `bin/spark doctor --live` must show no memory-saver
+findings and no `nodes differ` line. With 580.196.07 it also says, for each node, that
+the kernel is not qualified here; with 580.178.04 it shows no kernel findings.
 
 ### Revert the 64 KiB kernel
 
 Stop the service. On every node, put the retained 4 KiB entry in the pin
-file (`gnulinux-advanced-$uuid>gnulinux-7.0.0-1019-nvidia-advanced-$uuid`),
+file (`gnulinux-advanced-$uuid>gnulinux-7.0.0-1019-nvidia-advanced-$uuid`, or `1027` for
+`1019` with 580.196.07),
 run `sudo update-grub` and reboot. The memory service activates the original swap and leaves THP alone,
 and the memory saver is not built for the 4 KiB kernel, so stock UVM loads.
 Serve the `tp3-triangle-4k` shape (`bin/spark site shape tp3-triangle-4k --apply`). To remove everything,
@@ -498,8 +537,6 @@ Two files describe your site and stay out of git:
   [config/examples/nodes-direct2.json](../config/examples/nodes-direct2.json)),
   `config/nodes-ring4.local.json` for the TP4 ring profile (start from
   [config/examples/nodes-ring4.json](../config/examples/nodes-ring4.json)),
-  `config/nodes-pp2-tp2.local.json` for the four-node `pp2-tp2-ring` pipeline
-  profile (start from [config/examples/nodes-pp2-tp2.json](../config/examples/nodes-pp2-tp2.json)),
   or `config/nodes-switched*.local.json` for switched deployments (start from
   [config/examples/nodes-switched.json](../config/examples/nodes-switched.json) and see
   [switched-fabric.md](switched-fabric.md)). For offline checks on a fresh clone before writing host maps, `./scripts/example_site.py` initializes git-ignored example maps for every shape.
@@ -568,9 +605,10 @@ Two files describe your site and stay out of git:
   (a fork; the launch checks every node's `origin` against it), the three
   socket interface names above (the wired management interface, when yours is
   not `enP7s7`), `environment.VLLM_DS41_CED_REPLAY_WINDOW` (bounded CED
-  prefill replay window, decimal integer string `>= 128`, default `"128"`), and
+  prefill replay window, decimal integer string `>= 128`, default `"128"`),
   `host.fan_control` (`false` where the units run without
-  [fan control](#fan-floor-control)). Nothing else: any other change to the recipe changes what is
+  [fan control](#fan-floor-control)), and `server.api_key`
+  ([below](#api-key)). Nothing else: any other change to the recipe changes what is
   served, and is a commit ([below](#carrying-a-site-change-of-your-own)).
   A node map entry that names `management_interface` sets the three socket
   interfaces for that node itself, in place of the site value; `bin/spark doctor`
@@ -595,6 +633,52 @@ every node whose ordered image layers or runtime configuration differ.
 Commands that change the nodes need the configuration named with
 `--cluster-config` before the subcommand, for example
 `bin/spark --cluster-config config/cluster.json cluster start --apply`.
+
+### API key
+
+The server accepts any API key, and requests without one, unless the site names
+its own in `config/site.json`:
+
+```json
+{
+  "shape": "tp4-ring",
+  "set": {"server": {"api_key": "<your key>"}}
+}
+```
+
+Any printable ASCII without spaces works; an empty string, the default, accepts
+any key again. Keep the file to yourself, copy it to the nodes and restart the
+engine, which reads the key only when it starts:
+
+```sh
+chmod 600 config/site.json
+bin/spark --cluster-config config/cluster.json cluster sync --apply
+bin/spark --cluster-config config/cluster.json cluster start --replace --apply
+```
+
+Clients then send `Authorization: Bearer <your key>`, as OpenAI clients do with
+their API key; a request without it gets `401 Unauthorized`. The server does not
+read `x-api-key`, so give an Anthropic client the key as its auth token
+(`ANTHROPIC_AUTH_TOKEN`). `bin/spark bench`, the lab's scripts and the model
+watcher send the key by themselves to the machines of the site's node maps, when
+`config/site.json` of the checkout they run from has it. `scripts/agentx.py run`
+refuses to run against a server with a key.
+
+**The key does not close the port.** vLLM checks it only on paths that start
+with `/v1`, `/v2`, `/inference` or `/cohere`. Everything else still answers
+anyone who reaches port 8000: `/tokenize` and `/detokenize`, the health checks,
+`/metrics` and `/load`. They return no prompts or replies of other clients. On a
+network you do not trust, put a firewall or a reverse proxy that passes only
+`/v1` in front.
+
+Three groups of vLLM's routes that need no key are not served: Amazon SageMaker's
+`/invocations` and `/ping`, `/generative_scoring`, and `/scale_elastic_ep`. Images
+up to `spark-ds41f-1221`, and candidate-88 up to r8c, still serve them: there,
+`/invocations` generates text and `/generative_scoring` runs the model without
+the key.
+
+The key is not in a plan, a command line, a log or a benchmark record. Whoever
+may run `docker` on the head can read it from the container.
 
 ### A site profile replaces `serve_args` wholesale
 
@@ -697,7 +781,11 @@ batches:
    (`glp.dsv41-flash-1214-GLP-40-L1-39.gguf`, revision
    `551591433fca0920816fa1b7508518a468fa4f03`, `alpha: 0.75`, generation defaults
    `temperature: 0.3, top_p: 0.95`, sha256
-   `b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113`):
+   `b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113`). That Hugging Face
+   repository is gated with a click-through **Responsible Use Agreement** checkbox: accept it
+   once at https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 and
+   ensure `hf auth login` is authenticated before downloading (or download once on an
+   authenticated head node and copy `~/.cache/huggingface/hub/models--msuiche--DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40` to peer nodes):
 
    ```sh
    hf download msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 \
@@ -706,10 +794,13 @@ batches:
    ```
 
 3. **`deepseek-v4.1-flash-lite`** *(built-in `lite` block; no extra download)* — low-latency
-   co-served selector configured via top-level boolean technique switches in `lite`
-   (`moe`, `relax_acceptance`, `dead_rows_tau`, `gcouple_scale`, `reasoning_effort: "low"`,
-   `thinking_token_budget: 512`, `generation_defaults: {"temperature": 0.0}`), alongside
-   `"speculative": {"draft_quantization": true}`.
+   co-served selector configured in `lite` (`reasoning_effort: "low"`,
+   `thinking_token_budget: 512`, `generation_defaults: {"temperature": 0.0}`,
+   `dead_rows_tau`, `gcouple_scale`). Its expert pruning (`moe`) and relaxed draft
+   acceptance (`relax_acceptance`) are what make it `lite`: a profile may name them, and
+   can't turn them off.
+   Every request samples its drafts at half its temperature; `gcouple_scale` sets another
+   divisor for `lite`'s, and `false` drafts them at their own temperature.
 4. **`deepseek-v4.1-flash-ultra`** *(optional `lora` / `ultra` block)* — per-request rank-16
    `TinyERC2` LoRA adapter (`JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2`, revision
    `51d564197d509291d07c404eba56d9143664ee7b`, sha256
@@ -720,8 +811,10 @@ batches:
      --revision 51d564197d509291d07c404eba56d9143664ee7b
    ```
 
-`bin/spark doctor --download` fetches and verifies the checkpoint plus both optional
-artifacts (`glp` and `lora`). Both `glp` and `lora` degrade gracefully when absent: if a
+`bin/spark doctor --check-gates` checks whether your Hugging Face account has accepted the
+gated GLP agreement (`msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40`) before
+downloading, and `bin/spark doctor --download` fetches and verifies the checkpoint plus both
+optional artifacts (`glp` and `lora`). Both `glp` and `lora` degrade gracefully when absent: if a
 node lacks either file or an offline `--download` cannot reach it, `doctor` and
 `cluster start` emit a `WARN`, omit that optional block on every rank so ranks stay
 uniform, and serve the remaining model names; a present file whose `sha256` does not match
@@ -804,6 +897,11 @@ it is: a running container (the engine is serving, or an earlier start is still
 compiling) or a stopped one left by an earlier start or stop. Pass `--replace` to
 `cluster start` to remove it and start again.
 
+`cluster start`, `sync` and `reboot` each lock every node of their profile
+(`~/.spark-cluster.lock` there) and refuse, naming the holder, while another one
+is at work from any machine. The lock ends with the command, or two minutes after
+its machine goes silent. `cluster stop` warns about a holder and goes ahead.
+
 Stop: `bin/spark --cluster-config <profile> cluster stop --apply`, with the
 profile the engine was started from (the plan names it). It stops the exact
 containers and their memory guards and keeps the containers for inspection. It
@@ -836,7 +934,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 }'
 ```
 
-A JSON reply with a `choices` entry means the cluster serves. Then measure it,
+A JSON reply with a `choices` entry means the cluster serves. If the site sets an
+[API key](#api-key), add `-H 'Authorization: Bearer <your key>'`. Then measure it,
 from the head node, against the running, otherwise idle service:
 
 ```sh

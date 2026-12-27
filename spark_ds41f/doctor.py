@@ -11,6 +11,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 
@@ -261,14 +262,6 @@ _L2_PREFETCH_DEFAULT_MB = (
     ("VLLM_DS41_L2_PREFETCH_FFN_MB", "12"),
     ("VLLM_DS41_L2_PREFETCH_NEXT_MB", "12"),
 )
-_ROCE_MAX_COLLECTIVE_BY_SHAPE = {
-    "tp4-ring": "2097152",
-    "tp3-triangle": "4194304",
-    "tp3-switched": "4194304",
-    "tp3-triangle-4k": "4194304",
-    "tp2-direct": "4194304",
-    "tp2-switched": "4194304",
-}
 _RENDERED_ENV_KEYS = frozenset((
     "GLOO_SOCKET_IFNAME",
     "NCCL_SOCKET_IFNAME",
@@ -334,18 +327,9 @@ def _cluster_shape(cluster: dict) -> str | None:
     if not tp_raw or not str(tp_raw).isdigit():
         return None
     tp = int(tp_raw)
-    pp = topology.pipeline_parallel_size(cluster)
     fabric = cluster.get("fabric", {})
     transport = fabric.get("transport") if isinstance(fabric, dict) else None
     topo = fabric.get("topology") if isinstance(fabric, dict) else None
-    if pp > 1:
-        if topo == "switched" or (isinstance(transport, str) and transport.endswith("-switched")):
-            return f"pp{pp}-tp{tp}-switched"
-        if transport == topology.SOCKET:
-            return f"pp{pp}-tp{tp}-socket"
-        if transport == topology.PP2_RING4 and pp == 2 and tp == 2:
-            return "pp2-tp2-ring"
-        return f"pp{pp}-tp{tp}"
     if transport == "local" or tp == 1:
         return "tp1"
     if topo == "switched" or (isinstance(transport, str) and transport.endswith("-switched")):
@@ -368,6 +352,9 @@ def _qualified_reference(cluster: dict, shape: str, stem: str) -> dict | None:
             ref_rel = parent / f"{candidate_stem}.json"
             if (ROOT / ref_rel).is_file():
                 return read_cluster(str(ref_rel))
+        prod = read_json(DEFAULT_CLUSTER_CONFIG)
+        if shape in prod.get("shapes", {}) and cluster.get("promoted_baseline") == prod.get("promoted_baseline"):
+            return cluster_recipe.resolve(prod, shape)
         return None
     prod = read_json(DEFAULT_CLUSTER_CONFIG)
     if (
@@ -377,6 +364,16 @@ def _qualified_reference(cluster: dict, shape: str, stem: str) -> dict | None:
     ):
         return cluster_recipe.resolve(prod, shape)
     return None
+
+
+def _released_profile(cluster: dict, shape: str | None) -> dict | None:
+    """``shape`` as the release under this configuration's baseline shipped it."""
+    release = re.fullmatch(r"\d{4}-\d{2}-\d{2}-([\w-]+)", str(cluster.get("promoted_baseline")))
+    path = f"releases/{release[1]}/cluster.json" if release else None
+    if path is None or not (ROOT / path).is_file():
+        return None
+    recipe = read_json(path)
+    return cluster_recipe.resolve(recipe, shape) if shape in recipe.get("shapes", {}) else None
 
 
 def _comparable_serve_args(args: list, *, checked_l2_keys: frozenset[str] = frozenset()) -> list[str]:
@@ -436,7 +433,10 @@ def qualified_recipe_problems(cluster: dict, nodes: dict, upstreams: dict) -> li
     l2pf_enabled = str(env.get("VLLM_DS41_L2_PREFETCH", "1")) != "0"
 
     ref = _qualified_reference(cluster, shape_str, stem) if (shape_str and stem) else None
-    ref_l2 = ref.get("l2_prefetch") if isinstance(ref, dict) and isinstance(ref.get("l2_prefetch"), dict) else {}
+    # A build of the site's own has no profile to match in full; its release still says
+    # what the prefetch budgets and the RoCE limit were qualified at.
+    qualified = ref or _released_profile(cluster, shape_str) or {}
+    ref_l2 = qualified.get("l2_prefetch") if isinstance(qualified.get("l2_prefetch"), dict) else {}
 
     if "l2_prefetch" in cluster:
         l2pf = cluster["l2_prefetch"]
@@ -501,16 +501,9 @@ def qualified_recipe_problems(cluster: dict, nodes: dict, upstreams: dict) -> li
                         f"expected qualified {expected_band!r} for {shape_str}"
                     ))
 
-    ref_cutoff = (
-        str(ref["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"])
-        if isinstance(ref, dict)
-        and isinstance(ref.get("environment"), dict)
-        and "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES" in ref["environment"]
-        else None
-    )
-    if has_roce_cutoff and (ref_cutoff is not None or shape_str in _ROCE_MAX_COLLECTIVE_BY_SHAPE):
+    expected_cutoff = (qualified.get("environment") or {}).get("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES")
+    if has_roce_cutoff and expected_cutoff is not None:
         checked_keys.add("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES")
-        expected_cutoff = ref_cutoff if ref_cutoff is not None else _ROCE_MAX_COLLECTIVE_BY_SHAPE[shape_str]
         actual_cutoff = env.get("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES")
         if actual_cutoff != expected_cutoff:
             warnings.append(Warn(
@@ -613,6 +606,11 @@ def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
         problem = cluster_recipe.ced_replay_window_problem(cluster["environment"][replay_key])
         if problem:
             problems.append(problem)
+    media_decode_key = cluster_recipe.MEDIA_DECODE_BYTES_ENV
+    if media_decode_key in cluster.get("environment", {}):
+        problem = cluster_recipe.media_decode_bytes_problem(cluster["environment"][media_decode_key])
+        if problem:
+            problems.append(problem)
     if cluster.get("promoted_baseline") != upstreams.get("generated_from_baseline"):
         problems.append("cluster and upstream locks name different baselines")
     # A key no command reads is a setting that silently does nothing: an arm that names
@@ -642,8 +640,6 @@ def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
         problems.append("host.defragment_before_start must be a boolean")
     if "display_carveout_weights" in host and not isinstance(host["display_carveout_weights"], bool):
         problems.append("host.display_carveout_weights must be a boolean")
-    if "roce_aux_efficiency_cores" in host and not isinstance(host["roce_aux_efficiency_cores"], bool):
-        problems.append("host.roce_aux_efficiency_cores must be a boolean")
     for key in ("memguard_interval_seconds", "startup_memguard_interval_seconds"):
         value = host.get(key)
         if (
@@ -700,6 +696,13 @@ def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
         problems.append(f"config/sonar.json: the benchmark client is not pinned: {error}")
     else:
         problems.extend(f"config/sonar.json: {problem}" for problem in sonar_client.lock_problems(sonar_pin))
+    from . import train
+    try:
+        trainer_pin = json.loads(train.LOCK.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        problems.append(f"config/trainer.json: the trainer is not pinned: {error}")
+    else:
+        problems.extend(f"config/trainer.json: {problem}" for problem in train.pin_problems(trainer_pin))
     watchlist_path = ROOT / "docs/inspiration.md"
     watchlist = (
         watchlist_path.read_text(encoding="utf-8") if watchlist_path.is_file() else ""
@@ -1491,6 +1494,52 @@ def wireless_warnings(
     return warnings
 
 
+# Filesystems whose data arrives over the network. findmnt reports a FUSE mount as
+# fuse.<name>, so the FUSE network clients are listed by that name.
+NETWORK_FILESYSTEMS = frozenset((
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "lustre", "glusterfs", "beegfs",
+    "gpfs", "afs", "ncpfs", "sshfs", "s3fs", "rclone", "gcsfuse", "juicefs",
+))
+
+
+def mount_filesystems_query(cluster: dict) -> str:
+    """A host fact naming the filesystem under every mount source of the profile:
+    tab-separated ``path|type|device`` entries. A path that is not itself a mount point
+    reports the mount that holds it, through its symlinks."""
+    sources = dict.fromkeys(
+        host_path(cluster, source) for source, _, _ in cluster["container"].get("mounts", ()))
+    return (
+        "printf 'mount_filesystems=%s\\n' \"$(for p in "
+        + " ".join(shlex.quote(source) for source in sources)
+        + r"""; do
+  printf '%s|%s\n' "$p" "$(findmnt -rn -o FSTYPE,SOURCE -T "$(readlink -m "$p")" 2>/dev/null | awk 'NR == 1 {print $1 "|" $2}')"
+done | paste -s -)"
+"""
+    )
+
+
+def network_filesystem_warnings(node_name: str, facts: dict[str, str]) -> list[str]:
+    """Mount sources (the checkpoint, its hub, the JIT cache) on a network filesystem.
+
+    The engine reads the weights at load and Engram's on-disk rows while it serves, as
+    small direct reads sized for a local NVMe drive. Over NFS or another network
+    filesystem every one of them waits on the network. These are warnings: the cost is
+    load time and read latency, not correctness.
+    """
+    warnings = []
+    for entry in filter(None, facts.get("mount_filesystems", "").split("\t")):
+        path, _, mount = entry.partition("|")
+        fstype, _, device = mount.partition("|")
+        if fstype.removeprefix("fuse.") not in NETWORK_FILESYSTEMS:
+            continue
+        origin = f"{fstype} from {device}" if device else fstype
+        warnings.append(Warn(
+            f"{node_name}: {path} is on a network filesystem ({origin}); weight loading and "
+            "Engram's disk reads then wait on the network, so keep it on the node's local drive"
+        ))
+    return warnings
+
+
 def lldp_cabled(cluster: dict, nodes: dict) -> bool:
     """Whether sparknet reads this profile's cables over LLDP: two or more nodes cabled
     to each other. It reads a switched fabric's rails from sysfs instead."""
@@ -2014,6 +2063,37 @@ def running_image_problems(cluster: dict, images: dict[str, dict]) -> list[str]:
     return problems
 
 
+def serving_problems(cluster: dict, nodes: dict, launches: dict[str, str]) -> list[str]:
+    """What matching containers do not show: that they are one launch, that each node's memory
+    guard runs, and that the engine answers. ``launches`` is each running container's launch id."""
+    problems = []
+    if len(set(launches.values())) > 1:
+        problems.append("the ranks are from different launches: "
+                        + ", ".join(f"{name} {launch[:12] or 'none'}" for name, launch in launches.items()))
+    for node in nodes["nodes"]:
+        if node["name"] not in launches:
+            continue
+        try:
+            if not memguard_is_active(cluster, nodes, node):
+                problems.append(f"{node['name']}: {cluster['container']['name']}-memguard.service is not active; "
+                                "nothing ends the engine when memory runs out")
+        except NodeUnreachable as error:
+            problems.append(str(error))
+    head = next((node for node in nodes["nodes"] if node.get("head")), None)
+    ready = cluster.get("deployment", {}).get("ready_url")
+    if ready and head and len(launches) == len(nodes["nodes"]):
+        # The model list is served even after the engine behind it died; /health is not.
+        for url in (ready, urllib.parse.urljoin(ready, "/health")):
+            answer = run_probe(nodes, head, "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null",
+                               "--max-time", "5", url)
+            if not api_answered(answer):
+                problems.append(f"{head['name']}: {url} does not answer "
+                                f"({answer.stderr.strip() or f'curl exit {answer.returncode}'}); "
+                                "the engine is still starting, or is dead")
+                break
+    return problems
+
+
 def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> list[str]:
     """Findings about the live cluster: errors, and Warn for the minor ones.
 
@@ -2035,7 +2115,23 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
         cluster = cluster_recipe.without_glp(cluster)
         if not steered:
             serving = cluster_recipe.without_glp(serving)
-        problems.append((steered_without_file if steered else glp_not_installed)(profile, path, missing))
+        glp_warning = (steered_without_file if steered else glp_not_installed)(profile, path, missing)
+        glp_repo = profile.get("glp", {}).get("repo")
+        if glp_repo and nodes.get("nodes"):
+            probe_node = next((n for n in nodes["nodes"] if n.get("head")), nodes["nodes"][0])
+            gate_probe = probe_hf_repo_gate(profile, nodes, probe_node, glp_repo)
+            if gate_probe.get("status") == "authorized":
+                glp_warning = Warn(
+                    f"{glp_warning} (Hugging Face gate check on {probe_node['name']}: "
+                    "Responsible Use Agreement accepted; run 'bin/spark doctor --download')"
+                )
+            else:
+                gate_msg = format_hf_gate_problem(
+                    probe_node["name"], glp_repo, "GLP vector", gate_probe
+                )
+                if gate_msg:
+                    glp_warning = Warn(f"{glp_warning} ({gate_msg})")
+        problems.append(glp_warning)
     lora_path, missing_lora = lora_missing(profile, nodes)
     lora_loaded = bool(missing_lora) and engine_lora(profile, nodes)
     if missing_lora:
@@ -2050,6 +2146,7 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
     glp_verified: list[str] = []
     lora_verified: list[str] = []
     running_images = {}
+    launches: dict[str, str] = {}
     trial_path = kernel_policy_path(cluster)
     trial = json.loads(trial_path.read_text()) if trial_path.exists() else None
     kernel_inventories = {}
@@ -2082,7 +2179,8 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
         problems.extend(desktop_problems(node["name"], desktop.stdout))
         boot = run_ssh(nodes, node, "efibootmgr")
         problems.extend(boot_order_problems(node["name"], boot.stdout))
-        facts = host_facts(remote_shell(nodes, node, HOST_FACTS_QUERY).stdout)
+        facts = host_facts(remote_shell(
+            nodes, node, HOST_FACTS_QUERY + mount_filesystems_query(cluster)).stdout)
         if facts.get("kernel"):
             page_kb = facts.get("page_kb", "")
             kernels[node["name"]] = (facts["kernel"], int(page_kb) * 1024 if page_kb.isdigit() else None)
@@ -2098,6 +2196,7 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
         problems.extend(nvme_pcie_link_warnings(node["name"], facts))
         problems.extend(hardware_clock_write_warnings(node["name"], facts))
         problems.extend(wireless_warnings(node["name"], facts, node=node, env=cluster.get("environment")))
+        problems.extend(network_filesystem_warnings(node["name"], facts))
         problems.extend(lldpd_warnings(node["name"], facts, cabled=lldp_cabled(cluster, nodes)))
         problems.extend(fan_control_problems(node["name"], facts, fan_control=fan_control))
         problems.extend(memory_block_warnings(node["name"], facts))
@@ -2145,6 +2244,8 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
         inspection = json.loads(result.stdout)[0]
         if not inspection["State"]["Running"]:
             problems.append(f"{node['name']}: container is not running")
+        else:
+            launches[node["name"]] = (inspection["Config"].get("Labels") or {}).get(LAUNCH_LABEL, "")
         problems.extend(
             clock_latch_problems(node["name"], facts, bool(inspection["State"]["Running"]))
         )
@@ -2170,6 +2271,9 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
                 image["Config"].get("Env"),
             )
         )
+        if node.get("head"):
+            problems.extend(api_key_problems(node["name"], inspection["Config"]["Env"],
+                                             cluster_recipe.site_api_key(ROOT)))
         problems.extend(
             mount_problems(node["name"], expected_binds(serving), inspection["HostConfig"]["Binds"])
         )
@@ -2181,6 +2285,7 @@ def live_doctor(cluster: dict, nodes: dict, notes: list[str] | None = None) -> l
                                             inspection["HostConfig"].get("CpusetCpus") or "", capacities,
                                             extra_cpus=nccl_proxy_cpuset))
     problems.extend(running_image_problems(cluster, running_images))
+    problems.extend(serving_problems(cluster, nodes, launches))
     if trial:
         problems.extend(kernel_readiness.alignment(kernel_inventories))
         if corrections:
@@ -2430,6 +2535,72 @@ def _node_free_gib(cluster: dict, nodes: dict, node: dict) -> float | None:
     return int(raw) / float(1 << 30) if raw.isdigit() else None
 
 
+_GATED_HF_MARKERS = (
+    "gatedrepo",
+    "gated repo",
+    "401",
+    "403",
+    "is restricted",
+    "access denied",
+    "requires approval",
+    "not in the authorized list",
+    "please log in",
+    "localtokennotfounderror",
+)
+
+_PRIORITY_HF_MARKERS = (
+    "cannot access gated repo",
+    "access to model",
+    "access denied",
+    "gatedrepoerror",
+    "repositorynotfound",
+    "revisionnotfound",
+    "entrynotfound",
+    "401 client error",
+    "403 client error",
+    "error:",
+)
+
+
+def _gated_hf_hint(text: str, repo: str | None) -> str:
+    lower = text.lower()
+    if not any(marker in lower for marker in _GATED_HF_MARKERS):
+        return ""
+    if "https://huggingface.co/" in text and "hf auth login" in lower:
+        return ""
+    if repo:
+        cache_dir = f"~/.cache/huggingface/hub/models--{repo.replace('/', '--')}"
+        return (
+            f" ({repo} is a gated Hugging Face repository: accept its Responsible Use Agreement / "
+            f"terms at https://huggingface.co/{repo} in a browser and run 'hf auth login' on the node, "
+            f"or copy {cache_dir} from an authenticated node)"
+        )
+    return (
+        " (gated Hugging Face repository: accept its terms on https://huggingface.co "
+        "and run 'hf auth login' on the node)"
+    )
+
+
+def _summarize_hf_download_failure(
+    stderr: str,
+    stdout: str,
+    returncode: int,
+    *,
+    repo: str | None = None,
+) -> str:
+    combined = "\n".join(part for part in (stderr.strip(), stdout.strip()) if part)
+    lines = [line.strip() for line in combined.splitlines() if line.strip()]
+    if not lines:
+        return f"exit {returncode}"
+    chosen = lines[-1]
+    for line in lines:
+        low = line.lower()
+        if any(marker in low for marker in _PRIORITY_HF_MARKERS):
+            chosen = line
+            break
+    return chosen + _gated_hf_hint(combined, repo)
+
+
 def _run_node_hf_download(
     cluster: dict,
     nodes: dict,
@@ -2450,9 +2621,14 @@ def _run_node_hf_download(
             f"{min_free_gib:.1f} GiB before downloading {label}"
         )
     assert hf_args and hf_args[0] == "hf"
+    repo = (
+        hf_args[2]
+        if len(hf_args) >= 3 and hf_args[1] == "download" and not hf_args[2].startswith("-")
+        else None
+    )
     subargs = shlex.join(hf_args[1:])
     hf_cache = host_path(cluster, "{home}/.cache/huggingface")
-    image = cluster.get("container", {}).get("image", "spark-ds41f:1209")
+    image = cluster.get("container", {}).get("image", "spark-ds41f:1221")
     script = (
         "set -euo pipefail\n"
         f"mkdir -p {shlex.quote(hf_cache)}\n"
@@ -2478,9 +2654,227 @@ def _run_node_hf_download(
     print(f"{node['name']}: downloading {label} ({shlex.join(hf_args)})...")
     result = remote_shell(nodes, node, script)
     if result.returncode:
-        detail = (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}").splitlines()[-1]
+        detail = _summarize_hf_download_failure(
+            result.stderr, result.stdout, result.returncode, repo=repo
+        )
         return f"{node['name']}: failed to download {label}: {detail}"
     return None
+
+
+_HF_GATE_PROBE_PY = """\
+import json, os, pathlib, sys, urllib.error, urllib.request
+
+repo = sys.argv[1]
+hf_cache = pathlib.Path(sys.argv[2]).expanduser()
+token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+if not token:
+    candidates = []
+    if os.environ.get("HF_TOKEN_PATH"):
+        candidates.append(pathlib.Path(os.environ["HF_TOKEN_PATH"]).expanduser())
+    if os.environ.get("HF_HOME"):
+        candidates.append(pathlib.Path(os.environ["HF_HOME"]).expanduser() / "token")
+    candidates.append(hf_cache / "token")
+    candidates.append(pathlib.Path.home() / ".cache" / "huggingface" / "token")
+    for path in candidates:
+        try:
+            if path.is_file():
+                raw = path.read_text(encoding="utf-8").strip()
+                if raw:
+                    token = raw
+                    break
+        except OSError:
+            pass
+
+has_token = bool(token)
+endpoint = (os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+url = f"{endpoint}/api/models/{repo}/auth-check"
+headers = {"User-Agent": "spark-ds41f-doctor/1.0"}
+if has_token:
+    headers["Authorization"] = f"Bearer {token}"
+
+req = urllib.request.Request(url, method="HEAD", headers=headers)
+try:
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        code = int(getattr(resp, "status", 200))
+        print(json.dumps({"status": "authorized", "http_status": code, "has_token": has_token}))
+except urllib.error.HTTPError as exc:
+    code = int(exc.code)
+    err_code = (exc.headers.get("x-error-code") or "").strip()
+    err_msg = (exc.headers.get("x-error-message") or "").strip()
+    low = f"{err_code} {err_msg}".lower()
+    is_gated = "gated" in low or "restricted" in low or "authorized list" in low
+    if code == 403 and is_gated:
+        status = "agreement_not_accepted" if has_token else "no_token"
+    elif code == 401 and not has_token and is_gated:
+        status = "no_token"
+    elif code == 401 and has_token:
+        status = "invalid_token"
+    elif code == 404:
+        status = "not_found"
+    else:
+        status = "http_error"
+    print(json.dumps({
+        "status": status,
+        "http_status": code,
+        "has_token": has_token,
+        "error_code": err_code,
+    }))
+except Exception:
+    print(json.dumps({"status": "unreachable", "has_token": has_token}))
+"""
+
+
+def probe_hf_repo_gate(
+    cluster: dict,
+    nodes: dict,
+    node: dict | None,
+    repo: str,
+) -> dict[str, object]:
+    """Probe Hugging Face ``/api/models/<repo>/auth-check`` on ``node`` (or locally when
+    ``node`` is None) without ever reading or transmitting the token value off the node."""
+    if not cluster_recipe.LORA_REPO_RE.match(repo):
+        return {"status": "unknown"}
+    hf_cache = host_path(cluster, "{home}/.cache/huggingface") if node is not None else str(
+        Path.home() / ".cache" / "huggingface"
+    )
+    if node is not None:
+        cmd = (
+            f"python3 -c {shlex.quote(_HF_GATE_PROBE_PY)} "
+            f"{shlex.quote(repo)} {shlex.quote(hf_cache)}"
+        )
+        result = remote_shell(nodes, node, cmd)
+    else:
+        result = subprocess.run(
+            [sys.executable, "-c", _HF_GATE_PROBE_PY, repo, hf_cache],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if result.returncode != 0 or not result.stdout.strip():
+        return {"status": "unknown"}
+    last_line = result.stdout.strip().splitlines()[-1]
+    try:
+        parsed = json.loads(last_line)
+    except ValueError:
+        return {"status": "unknown"}
+    return parsed if isinstance(parsed, dict) and "status" in parsed else {"status": "unknown"}
+
+
+def format_hf_gate_problem(
+    where: str,
+    repo: str,
+    label: str,
+    probe: dict[str, object],
+) -> str | None:
+    """Format an actionable message when a Hugging Face gate check detects an unaccepted
+    Responsible Use Agreement, missing token, or invalid token."""
+    status = probe.get("status")
+    url = f"https://huggingface.co/{repo}"
+    if status == "agreement_not_accepted":
+        return (
+            f"{where}: Hugging Face account is logged in, but the gated agreement for {label} "
+            f"({repo}) has not been accepted — open {url} in a browser, tick the Responsible Use "
+            "Agreement / terms checkbox, and re-run 'bin/spark doctor --download'"
+        )
+    if status == "no_token":
+        return (
+            f"{where}: {label} ({repo}) is a gated Hugging Face repository and no Hugging Face "
+            f"token is configured on {where} (~/.cache/huggingface/token or HF_TOKEN) — accept "
+            f"the Responsible Use Agreement / terms at {url} in a browser and run 'hf auth login'"
+        )
+    if status == "invalid_token":
+        return (
+            f"{where}: Hugging Face token on {where} was rejected (HTTP 401) while checking "
+            f"{label} ({repo}) — run 'hf auth login' with a valid token and ensure the "
+            f"Responsible Use Agreement / terms are accepted at {url}"
+        )
+    return None
+
+
+def _configured_hf_repos(cluster: dict) -> list[tuple[str, str, bool]]:
+    """Return ``(label, repo, optional)`` for every Hugging Face repository in ``cluster``."""
+    repos: list[tuple[str, str, bool]] = []
+    if "models" in cluster:
+        dl = cluster_recipe.model_download(cluster)
+        if dl:
+            parts = shlex.split(dl)
+            if len(parts) >= 3 and parts[:2] == ["hf", "download"] and not parts[2].startswith("-"):
+                repos.append((f"model ({cluster.get('model', 'default')})", parts[2], False))
+    if isinstance(cluster.get("glp"), dict) and cluster["glp"].get("repo"):
+        repos.append((f"GLP vector ({cluster['glp'].get('file', 'glp')})", cluster["glp"]["repo"], True))
+    if isinstance(cluster.get("lora"), dict) and cluster["lora"].get("repo"):
+        repos.append((f"LoRA adapter ({cluster['lora']['repo']})", cluster["lora"]["repo"], True))
+    return repos
+
+
+def check_pinned_hf_gates(cluster: dict, nodes: dict) -> list[str]:
+    """Explicit ``bin/spark doctor --check-gates`` check for every configured Hugging Face
+    repository (model, GLP vector, LoRA adapter), probing the head node over SSH when site
+    addresses are configured and falling back to local check otherwise."""
+    target_node: dict | None = None
+    where = "local"
+    if nodes.get("nodes") and not site_node_problems(cluster, nodes):
+        cand = next((n for n in nodes["nodes"] if n.get("head")), nodes["nodes"][0])
+        ping = run_ssh(nodes, cand, "true")
+        if ping.returncode == 0:
+            target_node = cand
+            where = cand["name"]
+    findings: list[str] = []
+    for label, repo, optional in _configured_hf_repos(cluster):
+        probe = probe_hf_repo_gate(cluster, nodes, target_node, repo)
+        status = probe.get("status")
+        if status == "authorized":
+            auth_note = "authenticated" if probe.get("has_token") else "public"
+            print(f"{where}: Hugging Face gate OK for {label} ({repo}, {auth_note})")
+            continue
+        msg = format_hf_gate_problem(where, repo, label, probe)
+        if msg is None:
+            if status == "not_found":
+                msg = (
+                    f"{where}: Hugging Face repository {repo} ({label}) returned HTTP 404 "
+                    "(not found or private without access)"
+                )
+            else:
+                msg = f"{where}: could not reach Hugging Face gate check for {label} ({repo})"
+        findings.append(Warn(msg) if optional else msg)
+    return findings
+
+
+def _copy_hf_repo_from_peer(
+    cluster: dict,
+    nodes: dict,
+    src_node: dict,
+    dst_node: dict,
+    repo: str,
+) -> bool:
+    """Copy a small verified Hugging Face cache directory (such as a gated 603 KB GLP vector)
+    from ``src_node`` to ``dst_node`` without touching credentials or tokens."""
+    if not cluster_recipe.LORA_REPO_RE.match(repo):
+        return False
+    hub_dir = host_path(cluster, "{home}/.cache/huggingface/hub")
+    repo_dir = f"models--{repo.replace('/', '--')}"
+    pull_b64 = remote_shell(
+        nodes,
+        src_node,
+        f"tar -C {shlex.quote(hub_dir)} -czf - {shlex.quote(repo_dir)} | base64",
+    )
+    if pull_b64.returncode or not pull_b64.stdout.strip():
+        return False
+    payload = pull_b64.stdout
+    push_cmd = (
+        f"mkdir -p {shlex.quote(hub_dir)} && "
+        f"base64 -d | tar -C {shlex.quote(hub_dir)} -xzf -"
+    )
+    push = subprocess.run(
+        ["ssh", *ssh_options(), ssh_target(nodes, dst_node), shlex.join(["bash", "-c", push_cmd])],
+        input=payload,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    return push.returncode == 0
 
 
 def download_pinned_artifacts(cluster: dict, nodes: dict) -> list[str]:
@@ -2490,6 +2884,12 @@ def download_pinned_artifacts(cluster: dict, nodes: dict) -> list[str]:
     if site_problems:
         return site_problems
     problems: list[str] = []
+    verified_glp_node: dict | None = None
+    if cluster.get("glp"):
+        for candidate_node in nodes["nodes"]:
+            if not node_glp_problems(cluster, nodes, candidate_node):
+                verified_glp_node = candidate_node
+                break
     for node in nodes["nodes"]:
         # 1. Configured model snapshot
         if "models" in cluster:
@@ -2542,29 +2942,64 @@ def download_pinned_artifacts(cluster: dict, nodes: dict) -> list[str]:
             g_probs = node_glp_problems(cluster, nodes, node)
             is_glp_missing = bool(g_probs) and all("GLP steering file is missing" in p for p in g_probs)
             if not g_probs:
+                verified_glp_node = verified_glp_node or node
                 print(f"{node['name']}: GLP verified ({glp['file']}, sha256 {glp['sha256'][:12]}...)")
             elif not is_glp_missing or not glp_absent():
                 # Non-missing failure, existing unreadable path, or SSH failure: fail closed to match launch preflight.
                 problems.extend(g_probs)
             else:
-                err = _run_node_hf_download(
-                    cluster, nodes, node,
-                    ["hf", "download", glp["repo"], glp["file"], "--revision", glp["revision"]],
-                    min_free_gib=1.0, label=f"GLP vector ({glp['file']})",
+                gate_probe = (
+                    probe_hf_repo_gate(cluster, nodes, node, glp["repo"])
+                    if glp.get("repo")
+                    else {"status": "unknown"}
                 )
+                gate_err = (
+                    format_hf_gate_problem(
+                        node["name"], glp["repo"], f"GLP vector ({glp['file']})", gate_probe
+                    )
+                    if glp.get("repo")
+                    else None
+                )
+                if gate_err is not None:
+                    err = gate_err
+                else:
+                    if gate_probe.get("status") == "authorized":
+                        print(f"{node['name']}: Hugging Face gate OK ({glp['repo']}: agreement accepted)")
+                    err = _run_node_hf_download(
+                        cluster, nodes, node,
+                        ["hf", "download", glp["repo"], glp["file"], "--revision", glp["revision"]],
+                        min_free_gib=1.0, label=f"GLP vector ({glp['file']})",
+                    )
                 g_probs = node_glp_problems(cluster, nodes, node)
+                if (
+                    g_probs
+                    and verified_glp_node is not None
+                    and verified_glp_node["name"] != node["name"]
+                    and glp.get("repo")
+                ):
+                    if _copy_hf_repo_from_peer(cluster, nodes, verified_glp_node, node, glp["repo"]):
+                        g_probs = node_glp_problems(cluster, nodes, node)
+                        if not g_probs:
+                            err = None
+                            print(
+                                f"{node['name']}: copied verified GLP vector ({glp['file']}) "
+                                f"from {verified_glp_node['name']}"
+                            )
                 still_missing = bool(g_probs) and all("GLP steering file is missing" in p for p in g_probs)
                 if not g_probs:
+                    verified_glp_node = verified_glp_node or node
                     if err:
                         problems.append(Warn(err))
                     else:
                         print(f"{node['name']}: GLP verified ({glp['file']}, sha256 {glp['sha256'][:12]}...)")
                 elif still_missing and glp_absent():
                     if err:
+                        hint = _gated_hf_hint(err, glp.get("repo"))
                         problems.append(
                             Warn(
-                                f"{err}; GLP steering is optional (the cluster still serves stock weights, "
-                                'or set "unset": ["glp"] in a site overlay)'
+                                f"{err}{hint}; GLP steering is optional (cluster start automatically omits "
+                                f"{glp.get('served_model_name', 'deepseek-v4.1-flash-weightless')} and "
+                                "serves the remaining models when any node lacks the file)"
                             )
                         )
                     else:
@@ -2664,6 +3099,8 @@ def command_doctor(args: argparse.Namespace) -> int:
     if getattr(args, "stream_rate", False) and not args.live:
         raise SystemExit("--stream-rate measures the nodes: use it with --live")
     findings = local_doctor(cluster, nodes, upstreams)
+    if getattr(args, "check_gates", False) and not split_findings(findings)[0]:
+        findings.extend(check_pinned_hf_gates(cluster, nodes))
     if getattr(args, "download", False) and not split_findings(findings)[0]:
         findings.extend(download_pinned_artifacts(cluster, nodes))
     if args.live and not split_findings(findings)[0]:

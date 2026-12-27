@@ -39,7 +39,7 @@ def request(n=4101):
     )
 
 
-def setup_pages(window=128, *, install=True, prefix_extend=False):
+def setup_pages(window=128, *, install=True):
     pool = Pool()
     groups = []
     for i in (0, 1):
@@ -59,10 +59,7 @@ def setup_pages(window=128, *, install=True, prefix_extend=False):
                  get_num_cached_tokens=lambda r: 0,
                  get_computed_blocks=lambda r, bound=None: (None, 0, 0))
     if install:
-        vllm_cfg = NS(additional_config={"ced": {"prefix_extend": prefix_extend}})
-        install_prefix_restore(
-            NS(kv_cache_manager=manager, connector=None, vllm_config=vllm_cfg)
-        )
+        install_prefix_restore(NS(kv_cache_manager=manager, connector=None))
     return groups, manager
 
 
@@ -77,7 +74,7 @@ def test_restore(window):
     for i, g in enumerate(groups):
         assert blocks[i][-1] is g.req_to_blocks[q.request_id][31]
         assert all(b is g.block_pool.null_block for b in blocks[i][:-1])
-    assert manager.get_num_cached_tokens(request(4150)) == 0
+    assert manager.get_num_cached_tokens(request(4150)) == 4096
     assert manager.get_num_cached_tokens(request(4100)) == 0
     assert manager.get_computed_blocks(q, 2000)[1] == 0
 
@@ -151,11 +148,10 @@ def test_preserve_native_lookup(reason):
 
 def test_allows_local_ced_prefix_restore_connector():
     groups, manager = setup_pages(install=False)
-    vllm_cfg = NS(additional_config={"ced": {"prefix_extend": False}})
+    # E.g. SparkNVMeKVConnector: local-GPU hits restore here, and any GPU-evicted
+    # miss still falls through to vLLM + NVMe recall with standard CED replay.
     connector = NS(allows_local_ced_prefix_restore=True)
-    install_prefix_restore(
-        NS(kv_cache_manager=manager, connector=connector, vllm_config=vllm_cfg)
-    )
+    install_prefix_restore(NS(kv_cache_manager=manager, connector=connector))
     assert groups[0]._sealed is not None
     q = request()
     for g in groups:
@@ -163,23 +159,10 @@ def test_allows_local_ced_prefix_restore_connector():
     blocks, end, gap = manager.get_computed_blocks(q)
     assert end == 4096 and gap == 0 and blocks[2] == ["encoder"]
 
-    # Prefix-extend is also supported on local-GPU hits with opt-in connectors
-    # (e.g. SparkNVMeKVConnector); any GPU-evicted miss still falls through to
-    # vLLM + NVMe recall with standard 128-token CED replay.
-    groups2, manager2 = setup_pages(install=False)
-    vllm_cfg_ext = NS(additional_config={"ced": {"prefix_extend": True}})
-    install_prefix_restore(
-        NS(kv_cache_manager=manager2, connector=connector, vllm_config=vllm_cfg_ext)
-    )
-    assert groups2[0]._sealed is not None
-    assert groups2[0]._prefix_extend is True
-
     # Unknown connectors without explicit opt-in still back off.
-    groups3, manager3 = setup_pages(install=False)
-    install_prefix_restore(
-        NS(kv_cache_manager=manager3, connector=object(), vllm_config=vllm_cfg_ext)
-    )
-    assert groups3[0]._sealed is None
+    groups2, manager2 = setup_pages(install=False)
+    install_prefix_restore(NS(kv_cache_manager=manager2, connector=object()))
+    assert groups2[0]._sealed is None
 
 
 def test_repeat_after_reset_and_eviction(monkeypatch):
@@ -264,7 +247,7 @@ def test_probe_hoists_resolve_block_hashes(monkeypatch):
 
 
 def test_multiturn_post_decode_prefix_extension():
-    groups, manager = setup_pages(window=2560, prefix_extend=True)
+    groups, manager = setup_pages(window=2560)
 
     # Simulate realistic encoder prefix lookup capped at what prior turns cached.
     cached_encoder_end = [0]
@@ -337,7 +320,7 @@ def test_multiturn_post_decode_prefix_extension():
 
     # Safety: a donor with higher floor (prompt 3000 -> floor 440, sealed at 2816)
     # cannot be reused by a shorter request requiring deeper causal history (prompt 2900 -> floor 340).
-    groups_hi, manager_hi = setup_pages(window=2560, prefix_extend=True)
+    groups_hi, manager_hi = setup_pages(window=2560)
     manager_hi.coordinator.find_longest_cache_hit = lambda hashes, max_end, n: (
         ([], [], ["encoder"]),
         min(max_end, 2816),
@@ -353,3 +336,40 @@ def test_multiturn_post_decode_prefix_extension():
     shorter = make_turn_req("shorter", prompt_n=2900, total_n=2900)
     shorter.num_computed_tokens = 0
     assert manager_hi.get_num_cached_tokens(shorter) == 0
+
+
+@pytest.mark.parametrize("window,prompt_n", [(128, 4150), (2560, 4300)])
+def test_cache_blocks_seals_prompt_before_sliding_window_skips_tail(window, prompt_n):
+    """Sealing during cache_blocks preserves end_prompt even after long decode
+    retires the prompt's blocks via remove_skipped_blocks."""
+    groups, manager = setup_pages(window=window)
+    donor = request(prompt_n)
+    donor.status = RequestStatus.RUNNING
+    donor.num_computed_tokens = 0
+    for i, g in enumerate(groups):
+        g.req_to_blocks["donor"] = [
+            NS(is_null=False, block_id=900 + 50 * i + j, block_hash=None)
+            for j in range(36)
+        ]
+        # allocate_slots calls cache_blocks(donor, prompt_n) while num_computed_tokens is 0.
+        g.cache_blocks(donor, prompt_n, None, replay_boundaries=())
+    sealed_block_31 = [g.req_to_blocks["donor"][31] for g in groups]
+
+    # Simulate decode advancing to 4600 and remove_skipped_blocks replacing 0..34 with null_block.
+    donor.num_tokens = 4600
+    donor.num_computed_tokens = 4600
+    donor.block_hashes = [str(i).encode() for i in range(4600 // 128)]
+    donor.status = RequestStatus.FINISHED_STOPPED
+    for g in groups:
+        for idx in range(35):
+            g.req_to_blocks["donor"][idx] = NS(is_null=True, block_id=-1, block_hash=None)
+        g.cache_blocks_on_free(donor)
+
+    repeat = request(prompt_n)
+    repeat.request_id = "repeat"
+    repeat.num_computed_tokens = 0
+    assert manager.get_num_cached_tokens(repeat) == 4096
+    blocks, hit, gap = manager.get_computed_blocks(repeat)
+    assert hit == 4096 and gap == 0 and blocks[2] == ["encoder"]
+    for i in (0, 1):
+        assert blocks[i][-1] is sealed_block_31[i]

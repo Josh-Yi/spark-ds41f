@@ -127,9 +127,6 @@ def test_partition_gb10_multi_node_default_isolates_cluster1_l3(
 ):
     _populate_gb10_sysfs(tmp_path, with_l3=True)
     monkeypatch.setenv("NCCL_PROXY_CPUSET", "0-4")
-    monkeypatch.delenv("VLLM_ROCE_AUX_EFFICIENCY_CORES", raising=False)
-    monkeypatch.delenv("VLLM_PP_SPARKNET_P2P", raising=False)
-    monkeypatch.delenv("SPARKNET_ROCE_PP_PROXY_CPU", raising=False)
     monkeypatch.setenv("NCCL_IB_DISABLE", "0")
 
     # 1. Production multi-node container cpuset = 0-9,15-19:
@@ -146,7 +143,6 @@ def test_partition_gb10_multi_node_default_isolates_cluster1_l3(
     assert plan.worker_main_cpus == (18,)
     assert plan.engine_core_cpus == (17,)
     assert plan.ipc_cpus == (15,)
-    assert plan.pp_proxy_cpus == ()
     assert plan.engram_cpus == (5, 6)
     assert plan.api_server_cpus == (7, 8, 9)
     assert plan.nccl_proxy_cpus == (0, 1, 2, 3, 4)
@@ -202,123 +198,6 @@ def test_partition_gb10_multi_node_default_isolates_cluster1_l3(
     assert plan_10.api_server_cpus == (8, 9)
 
 
-def test_opt_out_aux_efficiency_preserves_nccl_proxy_threads_on_a725(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _populate_gb10_sysfs(tmp_path, with_l3=True)
-    monkeypatch.setenv("NCCL_PROXY_CPUSET", "0-4")
-    monkeypatch.setenv("VLLM_ROCE_AUX_EFFICIENCY_CORES", "0")
-    monkeypatch.delenv("VLLM_PP_SPARKNET_P2P", raising=False)
-
-    plan = cpu_affinity.partition_cpu_affinity(
-        allowed={0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 18, 19},
-        sysfs_root=tmp_path,
-        proxy_cpu_spec="big",
-    )
-    assert plan.proxy_cpus == (19,)
-    assert plan.worker_main_cpus == (18,)
-    assert plan.engine_core_cpus == (17,)
-    assert plan.worker_aux_cpus == (5, 6, 7, 8, 9)
-    assert plan.nccl_proxy_cpus == (0, 1, 2, 3, 4)
-
-    task_dir = tmp_path / "tasks_opt_out"
-    for tid, comm in [
-        (100, "VLLM::Worker_TP"),
-        (101, "gloo_tcp_loop"),
-        (102, "NCCL Progress 0"),
-        (103, "NCCL Service  0"),
-        (104, "sparknet-proxy"),
-    ]:
-        td = task_dir / str(tid)
-        td.mkdir(parents=True)
-        (td / "comm").write_text(f"{comm}\n", encoding="utf-8")
-
-    calls: dict[int, set[int]] = {}
-    monkeypatch.setattr(
-        cpu_affinity.os,
-        "sched_setaffinity",
-        lambda pid, cpus: calls.__setitem__(int(pid), set(cpus)),
-        raising=False,
-    )
-    cpu_affinity.apply_worker_thread_affinity(
-        plan, sysfs_root=tmp_path, task_root=task_dir, main_tid=100
-    )
-    assert calls[100] == {18}
-    assert calls[104] == {19}
-    assert calls[101] == {5, 6, 7, 8, 9}
-    # NCCL proxy threads MUST remain on NCCL_PROXY_CPUSET (0..4), never clobbered to 5..9!
-    assert calls[102] == {0, 1, 2, 3, 4}
-    assert calls[103] == {0, 1, 2, 3, 4}
-
-
-def test_pp2_dual_roce_proxy_reserves_dedicated_cluster1_core(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    sysfs = tmp_path / "sysfs"
-    _populate_gb10_sysfs(sysfs, with_l3=True)
-
-    calls: dict[int, set[int]] = {}
-    monkeypatch.setattr(
-        cpu_affinity.os,
-        "sched_getaffinity",
-        lambda pid: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 18, 19},
-        raising=False,
-    )
-    monkeypatch.setattr(
-        cpu_affinity.os,
-        "sched_setaffinity",
-        lambda pid, cpus: calls.__setitem__(int(pid), set(cpus)),
-        raising=False,
-    )
-    monkeypatch.delenv(cpu_affinity.ENV_CONTAINER_CPUSET, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_ROCE_AUX_EFFICIENCY, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_ENGRAM_CPU_AFFINITY, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_SPARKNET_PP_PROXY_CPU, raising=False)
-    monkeypatch.setenv(cpu_affinity.ENV_SPARKNET_PROXY_CPU, "big")
-    monkeypatch.setenv(cpu_affinity.ENV_PP_SPARKNET_P2P, "1")
-    monkeypatch.setenv("NCCL_PROXY_CPUSET", "0-4")
-    monkeypatch.setenv("NCCL_IB_DISABLE", "0")
-
-    plan = cpu_affinity.configure_worker_cpu_affinity(0, sysfs_root=sysfs)
-    assert plan is not None
-    assert plan.proxy_cpus == (19,)
-    assert plan.worker_main_cpus == (18,)
-    assert plan.engine_core_cpus == (17,)
-    assert plan.pp_proxy_cpus == (16,)
-    assert plan.engram_cpus == (5, 6)
-    assert plan.api_server_cpus == (7, 8, 9)
-    assert plan.worker_aux_cpus == (0, 1, 2, 3, 4)
-    assert plan.compile_cpus == (5, 6, 7, 8, 9, 15, 18)
-    assert cpu_affinity.os.environ[cpu_affinity.ENV_SPARKNET_PROXY_CPU] == "19"
-    assert cpu_affinity.os.environ[cpu_affinity.ENV_SPARKNET_PP_PROXY_CPU] == "16"
-    assert cpu_affinity.os.environ[cpu_affinity.ENV_ENGRAM_CPU_AFFINITY] == "5-6"
-
-    task_dir = tmp_path / "pp2_tasks"
-    for tid, comm in [
-        (300, "VLLM::Worker_TP"),
-        (301, "sparknet-proxy"),
-        (302, "sparknet-p2p"),
-        (303, "engram-reader"),
-        (304, "NCCL Service  0"),
-        (305, "gloo_tcp_loop"),
-    ]:
-        td = task_dir / str(tid)
-        td.mkdir(parents=True)
-        (td / "comm").write_text(f"{comm}\n", encoding="utf-8")
-
-    calls.clear()
-    applied = cpu_affinity.apply_worker_thread_affinity(
-        plan, sysfs_root=sysfs, task_root=task_dir, main_tid=300
-    )
-    assert calls[300] == {18}
-    assert calls[301] == {19}
-    assert calls[302] == {16}
-    assert calls[303] == {5, 6}
-    assert calls[304] == {0, 1, 2, 3, 4}
-    assert calls[305] == {0, 1, 2, 3, 4}
-    assert applied["sparknet-p2p:302"] == (16,)
-
-
 def test_tp1_local_uniproc_claims_prime_core_19_and_isolates_16mb_l3(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -326,9 +205,6 @@ def test_tp1_local_uniproc_claims_prime_core_19_and_isolates_16mb_l3(
     _populate_gb10_sysfs(sysfs, with_l3=True)
 
     monkeypatch.delenv(cpu_affinity.ENV_SPARKNET_PROXY_CPU, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_SPARKNET_PP_PROXY_CPU, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_PP_SPARKNET_P2P, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_ROCE_AUX_EFFICIENCY, raising=False)
     monkeypatch.delenv("NCCL_PROXY_CPUSET", raising=False)
     monkeypatch.setenv("NCCL_IB_DISABLE", "1")
 
@@ -372,7 +248,6 @@ def test_startup_to_serving_lifecycle_torch_threads_and_helpers(
         raising=False,
     )
     monkeypatch.delenv(cpu_affinity.ENV_CONTAINER_CPUSET, raising=False)
-    monkeypatch.delenv(cpu_affinity.ENV_ROCE_AUX_EFFICIENCY, raising=False)
     monkeypatch.delenv(cpu_affinity.ENV_ENGRAM_CPU_AFFINITY, raising=False)
     monkeypatch.setenv(cpu_affinity.ENV_SPARKNET_PROXY_CPU, "big")
     monkeypatch.setenv("NCCL_PROXY_CPUSET", "0-4")
@@ -421,11 +296,12 @@ def test_startup_to_serving_lifecycle_torch_threads_and_helpers(
     assert calls[506] == {15}
     assert calls[507] == {0, 1, 2, 3, 4}
 
-    # Spawned TileLang compiler worker widens back to compile_cpus.
+    # Spawned TileLang compiler worker widens back to compile_cpus, and to the slow
+    # cores no compiling engine needs.
     calls.clear()
     widened = cpu_affinity.widen_compile_process_affinity(sysfs_root=sysfs)
-    assert widened == (5, 6, 7, 8, 9, 15, 16, 18)
-    assert calls[0] == {5, 6, 7, 8, 9, 15, 16, 18}
+    assert widened == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 18)
+    assert calls[0] == set(widened)
 
     # Phase 4: steady-state serving locks main_tid to {18}, torch threads to 1,
     # OMP_NUM_THREADS to "1", and OMP_WAIT_POLICY to "PASSIVE".
@@ -522,7 +398,6 @@ def test_asymmetric_l3_inverted_clusters_select_largest_l3(
             "0-9\n" if cpu < 10 else "10-19\n", encoding="utf-8"
         )
 
-    monkeypatch.delenv(cpu_affinity.ENV_ROCE_AUX_EFFICIENCY, raising=False)
     monkeypatch.delenv("NCCL_PROXY_CPUSET", raising=False)
     monkeypatch.setenv("NCCL_IB_DISABLE", "0")
 

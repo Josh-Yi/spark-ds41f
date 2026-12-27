@@ -18,7 +18,6 @@ import torch.nn as nn
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.config import VllmConfig
 from vllm.distributed import (
-    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -39,9 +38,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
-    PPMissingLayer,
     extract_layer_index,
-    is_pp_missing_parameter,
     make_layers,
 )
 from vllm.model_executor.utils import set_weight_attrs
@@ -56,7 +53,6 @@ from vllm.models.deepseek_v41.nvidia.model import (
 from vllm.models.deepseek_v41.nvidia.model import (
     _make_deepseek_v4_weights_mapper as _make_deepseek_v4_weights_mapper,
 )
-from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from spark_ds41.sampling.sink import SinkConfig
@@ -68,6 +64,7 @@ from spark_ds41.tilelang.roce_direct import (
     DIRECT_ROCE_MAX_ROWS,
     DirectRocePending,
     allow_direct_roce,
+    configure_direct_roce,
 )
 from spark_ds41.model.attention import DeepseekV4Attention
 from spark_ds41.model.ced import ced_decoder_start, gather_rows, gather_sp_rows, scatter_rows
@@ -138,8 +135,16 @@ class DeepseekV4DecoderLayer(nn.Module):
     ):
         super().__init__()
 
+        from spark_ds41.cluster_features import get_additional_config
+
         config = vllm_config.model_config.hf_config
         self.hidden_size = config.hidden_size
+        # Disable only the fused producer/consumer path when comparing
+        # against regular SparkNet collectives. Keep the same transport.
+        # Set before this layer declares its kernels: every kernel owner and
+        # every call reads the mode from roce_direct.
+        self._direct_roce = get_additional_config(vllm_config).get("direct_roce", True)
+        configure_direct_roce(self._direct_roce)
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -547,13 +552,15 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
         ab_enabled = (
             sp_rows is not None
-            and glp is None
+            # A loaded vector steers nothing on an unsteered layer or step.
+            and not _glp_steers_layer(glp, layer_idx)
             and kernels.can_ab_ffn_sp(sp_rows, self.mhc, self.ffn, residual)
         )
         deferred_wob = None
         if sp_rows is None:
             allow_attn_direct = (
-                not encoder_only
+                getattr(self, "_direct_roce", True)
+                and not encoder_only
                 and getattr(self.mhc, "supports_direct_roce", False)
                 and not _glp_steers_layer(glp, layer_idx, attn=True)
                 and int(residual.shape[0]) <= DIRECT_ROCE_MAX_ROWS
@@ -579,13 +586,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             if sp_rows.unreduced and x.ndim == 3:
                 x = sp_prefill.unreduced_parts(x)
         del x_q
-        if glp is not None:
+        if _glp_steers_layer(glp, layer_idx, attn=True):
             if isinstance(x, DirectRocePending):
-                if _glp_steers_layer(glp, layer_idx, attn=True):
-                    x = x.materialize()
-                    glp.steer_attn(layer_idx, x, steer_rows)
-            else:
-                glp.steer_attn(layer_idx, x, steer_rows)
+                x = x.materialize()
+            glp.steer_attn(layer_idx, x, steer_rows)
         if ab_enabled and isinstance(x, torch.Tensor) and x.ndim == 2:
             x, residual, post_mix, res_mix, ffn_pre = kernels.run_ab_ffn_sp(
                 sp_rows,
@@ -621,8 +625,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         del attn_pre
         if sp_rows is None:
             allow_ffn_direct = (
-                direct_roce_ffn
-                and not (glp is not None and getattr(glp, "step_active", True))
+                getattr(self, "_direct_roce", True)
+                and direct_roce_ffn
+                and not _glp_steers_layer(glp, layer_idx)
                 and int(residual.shape[0]) <= DIRECT_ROCE_MAX_ROWS
             )
             with kernels.mxfp8_inputs(x_q), allow_direct_roce(allow_ffn_direct):
@@ -751,6 +756,10 @@ def _load_checkpoint_router_biases(
 
 CED_BOUNDARY_SYNC_MIN_TOKENS = 8192
 EXPERT_DYNAMIC_SLOTS = 48
+# Decode steps until an expert's count of uses halves, and how many of each token's
+# likeliest next-layer experts are read ahead.
+EXPERT_HALF_LIFE_STEPS = 128.0
+EXPERT_LOOKAHEAD_TOP_K = 4
 
 
 @dataclass
@@ -954,9 +963,7 @@ def _dummy_segment_output(
     full_num_tokens: int,
     dtype: torch.dtype,
     device: torch.device,
-) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
-    if not get_pp_group().is_last_rank:
-        return model.make_empty_intermediate_tensors(full_num_tokens, dtype, device)
+) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
     zeros = getattr(model, "_encoder_only_zeros", None)
     if (
         zeros is None
@@ -1038,20 +1045,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # candidate_source_layer_id keeps the candidates it publishes for the
         # later ratio-1 indexers (24/28/32/36) in its own staging (_candidates).
 
-        if get_pp_group().is_first_rank:
-            # Replicate packed BF16 embed_tokens on TP>=4 (~744 MiB extra per
-            # rank): eliminates 75%-zero reduce_scatter_embedding RDMA (~9.3 ms/
-            # chunk) in SP prefill and both target/draft embed AllReduces in
-            # decode with 0-ULP bit-exact output.
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens",
-                disable_tp=get_tensor_model_parallel_world_size() >= 4,
-            )
-        else:
-            self.embed_tokens = PPMissingLayer()
+        # Replicate packed BF16 embed_tokens on TP>=4 (~744 MiB extra per
+        # rank): eliminates 75%-zero reduce_scatter_embedding RDMA (~9.3 ms/
+        # chunk) in SP prefill and both target/draft embed AllReduces in
+        # decode with 0-ULP bit-exact output.
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=quant_config,
+            prefix=f"{prefix}.embed_tokens",
+            disable_tp=get_tensor_model_parallel_world_size() >= 4,
+        )
 
         self.engram_layout = EngramLayout.from_config(config)
 
@@ -1115,10 +1119,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.disk_engram or self.engram_hash is not None:
             self.register_engram_hashes()
 
-        if get_pp_group().is_last_rank:
-            self.norm = kernels.rms_norm(config.hidden_size, self.rms_norm_eps)
-        else:
-            self.norm = PPMissingLayer()
+        self.norm = kernels.rms_norm(config.hidden_size, self.rms_norm_eps)
 
         # The attention-sink detector (spark_ds41.sampling.sink) watches one column
         # of the pre-norm residual: each forward keeps that column of every
@@ -1129,7 +1130,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self._sink_bos_hidden: torch.Tensor | None = None
         self._sink_bos_captured: bool = True
         self._sink_bos_token_id: int = int(getattr(config, "bos_token_id", 0) or 0)
-        if get_pp_group().is_last_rank and sink_config is not None:
+        if sink_config is not None:
             self._sink_columns = torch.zeros(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_mult,
@@ -1148,6 +1149,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self._pending_engram_prefetch = None
         self._active_prefill_segment: tuple[str, tuple[int, int], bool] | None = None
         self._paused_prefill_carry: PausedPrefillCarry | None = None
+        self._restored_prompt_row: (
+            tuple[torch.Tensor, torch.Tensor | None] | None
+        ) = None
         self._staged_engram_layers_for_step: set[int] | None = None
         self._deferred_engram_early: dict[int, typing.Any] = {}
         self._encoder_only_zeros: torch.Tensor | None = None
@@ -1216,11 +1220,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # A captured forward's outputs, written in place: the hidden states and one
         # row block per auxiliary layer (set with them), for the CUDA graph sizes.
         # The graph manager adopts them rather than copying every replay's outputs.
-        graph_rows = (
-            vllm_config.compilation_config.max_cudagraph_capture_size or 0
-            if get_pp_group().is_last_rank
-            else 0
-        )
+        graph_rows = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._graph_outputs: tuple[torch.Tensor, list[torch.Tensor]] | None = (
             (
                 torch.empty(
@@ -1350,6 +1350,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 f"Invalid prefill layer segment bounds: ({start_layer!r}, {end_layer!r})"
             )
         self._active_prefill_segment = (req_id, (start_layer, end_layer), bool(is_final))
+
+    def restore_prompt_row(
+        self, req_id: str, hidden: torch.Tensor, columns: torch.Tensor | None
+    ) -> None:
+        """Let the next ``forward()`` return a cached prompt's last row, kept from the
+        step that computed it, and run no layer. The step has an empty layer slice, so
+        nothing is read for its Engram layers and a paused prefill's carry stays."""
+        self._active_prefill_segment = (req_id, (self.end_layer, self.end_layer), True)
+        self._restored_prompt_row = (hidden, columns)
+
+    def _restored_output(
+        self, hidden: torch.Tensor, columns: torch.Tensor | None, num_tokens: int
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        # Only the request's last row is read; the others repeat it. The drafter reads
+        # no auxiliary states: its context K/V came with the cached pages.
+        if columns is not None:
+            self._sink_columns[:num_tokens].copy_(columns.expand(num_tokens, -1))
+        rows = hidden.repeat(num_tokens, 1)
+        return (rows, []) if len(self.aux_hidden_state_layers) > 0 else rows
 
     def clear_paused_prefill(
         self, req_ids: Iterable[str] | None = None
@@ -1599,33 +1618,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def make_empty_intermediate_tensors(
-        self,
-        batch_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> IntermediateTensors:
-        # PP intermediate tensors carry the multi-stream hidden_states
-        # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
-        # token embedding to hc_mult streams before the first decoder
-        # layer and keeps that shape until the final hc collapse — plus the
-        # (num_tokens, hc_mult) pre-mix the next rank's first layer needs
-        # for its attention collapse.
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
-                    dtype=dtype,
-                    device=device,
-                ),
-                "pre_mix": torch.zeros(
-                    (batch_size, self.hc_mult),
-                    dtype=torch.float32,
-                    device=device,
-                ),
-            }
-        )
-
     def declare_kernels(self) -> None:
         """Declare the TileLang kernels the forward reaches outside its modules: the
         rank-order sum and the NCCL all-gathers' concatenation of the TP group's
@@ -1673,7 +1665,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             not self.prefill_sp_min_rows
             or full_num_tokens < self.prefill_sp_min_rows
             or self.start_layer != 0
-            or not get_pp_group().is_first_rank
             or get_tensor_model_parallel_world_size() <= 1
             or torch.cuda.is_current_stream_capturing()
         ):
@@ -1700,15 +1691,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None,
+        intermediate_tensors: None,  # vLLM's runner passes it; there are no stages
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
         ced_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         active_segment = getattr(self, "_active_prefill_segment", None)
         lora_rt = getattr(self, "lora_runtime", None)
         try:
             full_num_tokens = positions.shape[0]
+            restored = getattr(self, "_restored_prompt_row", None)
+            if restored is not None:
+                self._restored_prompt_row = None
+                return self._restored_output(*restored, full_num_tokens)
             seg_req_id: str | None = None
             seg_is_final = True
             loop_start = self.start_layer
@@ -1815,7 +1810,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 pending_aux_out = carry.pending_aux_out
                 encoder_only = (
                     carry.encoder_only
-                    and get_pp_group().is_last_rank
                     and not torch.cuda.is_current_stream_capturing()
                 )
                 lora_step_active = carry.lora_step_active
@@ -1966,6 +1960,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 engram_hashes[:, engram.layer_hash_index].copy_(
                                     carry.saved_engram_hashes[idx]
                                 )
+                            # The lookup writes zeros past this count, and a decode
+                            # step between the segments left its own row count here.
+                            self.engram_hash.num_tokens.fill_(full_num_tokens)
                         else:
                             query_start_loc, lookback_ids = (
                                 _resolve_engram_query_start_loc(
@@ -2060,68 +2057,62 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                     engram_hashes[:, engram.layer_hash_index].clone()
                                 )
 
-                if get_pp_group().is_first_rank:
-                    if inputs_embeds is not None:
-                        hidden_states = (
-                            inputs_embeds
-                            if sp is None
-                            else sp.local_slice(inputs_embeds)
-                        )
-                    elif sp is not None:
-                        if int(getattr(self.embed_tokens, "tp_size", 0)) == 1:
-                            # Replicated embed_tokens: look up only this rank's local SP
-                            # slice directly (zero RoCE traffic, 0-ULP bit-exact).
-                            real = sp.real_rows
-                            if real == sp.local_rows:
-                                hidden_states = self.embed_tokens(
-                                    input_ids[sp.start : sp.start + real]
-                                )
-                            elif real > 0:
-                                hidden_states = torch.empty(
-                                    (sp.local_rows, self.config.hidden_size),
-                                    dtype=torch.bfloat16,
-                                    device=input_ids.device,
-                                )
-                                hidden_states[:real] = self.embed_tokens(
-                                    input_ids[sp.start : sp.start + real]
-                                )
-                                hidden_states[real:].zero_()
-                            else:
-                                hidden_states = torch.zeros(
-                                    (sp.local_rows, self.config.hidden_size),
-                                    dtype=torch.bfloat16,
-                                    device=input_ids.device,
-                                )
+                if inputs_embeds is not None:
+                    hidden_states = (
+                        inputs_embeds
+                        if sp is None
+                        else sp.local_slice(inputs_embeds)
+                    )
+                elif sp is not None:
+                    if int(getattr(self.embed_tokens, "tp_size", 0)) == 1:
+                        # Replicated embed_tokens: look up only this rank's local SP
+                        # slice directly (zero RoCE traffic, 0-ULP bit-exact).
+                        real = sp.real_rows
+                        if real == sp.local_rows:
+                            hidden_states = self.embed_tokens(
+                                input_ids[sp.start : sp.start + real]
+                            )
+                        elif real > 0:
+                            hidden_states = torch.empty(
+                                (sp.local_rows, self.config.hidden_size),
+                                dtype=torch.bfloat16,
+                                device=input_ids.device,
+                            )
+                            hidden_states[:real] = self.embed_tokens(
+                                input_ids[sp.start : sp.start + real]
+                            )
+                            hidden_states[real:].zero_()
                         else:
-                            overlap_engram = (
-                                _prepare_non_disk_engram
-                                if (
-                                    not self.disk_engram
-                                    and self.engram_hash is not None
-                                    and input_ids is not None
-                                    and (active_segment is None or seg_engrams)
-                                )
-                                else None
+                            hidden_states = torch.zeros(
+                                (sp.local_rows, self.config.hidden_size),
+                                dtype=torch.bfloat16,
+                                device=input_ids.device,
                             )
-                            hidden_states = sp_prefill.reduce_scatter_embedding(
-                                self.embed_tokens,
-                                input_ids,
-                                sp.padded_rows,
-                                on_launched=overlap_engram,
-                            )
-                            if hidden_states is None:
-                                hidden_states = (
-                                    self.embed_tokens.forward_reduce_scatter(
-                                        input_ids, sp.padded_rows
-                                    )
-                                )
                     else:
-                        hidden_states = self.embed_input_ids(input_ids)
+                        overlap_engram = (
+                            _prepare_non_disk_engram
+                            if (
+                                not self.disk_engram
+                                and self.engram_hash is not None
+                                and input_ids is not None
+                                and (active_segment is None or seg_engrams)
+                            )
+                            else None
+                        )
+                        hidden_states = sp_prefill.reduce_scatter_embedding(
+                            self.embed_tokens,
+                            input_ids,
+                            sp.padded_rows,
+                            on_launched=overlap_engram,
+                        )
+                        if hidden_states is None:
+                            hidden_states = (
+                                self.embed_tokens.forward_reduce_scatter(
+                                    input_ids, sp.padded_rows
+                                )
+                            )
                 else:
-                    assert intermediate_tensors is not None
-                    hidden_states = intermediate_tensors["hidden_states"]
-                    if sp is not None:
-                        hidden_states = sp.local_slice(hidden_states)
+                    hidden_states = self.embed_input_ids(input_ids)
 
                 if self.disk_engram and input_ids is not None:
                     engram_hashes_computed = bool(staged_for_step)
@@ -2172,40 +2163,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
                 residual, post_mix, res_mix = None, None, None
                 pre_mix: torch.Tensor | None = None
-                if not get_pp_group().is_first_rank:
-                    assert intermediate_tensors is not None
-                    pre_mix = intermediate_tensors["pre_mix"]
-                    if sp is not None:
-                        pre_mix = sp.local_slice(pre_mix)
                 decoder_compacted = False
-                if (
-                    ced_indices is not None
-                    and self.ced_decoder_start is not None
-                    and self.start_layer > self.ced_decoder_start
-                ):
-                    # Pipeline transport keeps its original full-row ABI. A decoder
-                    # stage gathers only the rows materialized by the preceding stage.
-                    hidden_states = gather_rows(hidden_states, ced_indices)
-                    pre_mix = gather_rows(pre_mix, ced_indices)
-                    positions = gather_rows(positions, ced_indices)
-                    if input_ids is not None:
-                        input_ids = gather_rows(input_ids, ced_indices)
-                    if steer_rows is not None and full_steer_rows is not None:
-                        steer_rows = gather_rows(full_steer_rows, ced_indices)
-                    lite_moe = getattr(self, "lite_moe", None)
-                    if lite_moe is not None and lite_moe.should_launch():
-                        lite_moe.set_active_rows(
-                            gather_rows(
-                                lite_moe.step_rows(full_num_tokens),
-                                ced_indices,
-                            )
-                        )
-                    decoder_compacted = True
                 aux_hidden_states: list[torch.Tensor] = []
                 pending_aux_out: torch.Tensor | None = None
                 encoder_only = (
                     getattr(self, "_ced_encoder_only", False)
-                    and get_pp_group().is_last_rank
                     and not torch.cuda.is_current_stream_capturing()
                 )
                 if lora_step_active:
@@ -2213,24 +2175,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     if not lora_rt.weights_bound:
                         self.bind_lora_weights()
                     full_lora_rows = lora_rt.step_rows(full_num_tokens)
-                    lora_rt._active_rows = (
-                        gather_rows(full_lora_rows, ced_indices)
-                        if decoder_compacted and ced_indices is not None
-                        else full_lora_rows
-                    )
-                lite_moe = getattr(self, "lite_moe", None)
-                if (
-                    lite_moe is not None
-                    and decoder_compacted
-                    and ced_indices is not None
-                    and lite_moe.should_launch()
-                ):
-                    lite_moe.set_active_rows(
-                        gather_rows(
-                            lite_moe.step_rows(full_num_tokens),
-                            ced_indices,
-                        )
-                    )
+                    lora_rt._active_rows = full_lora_rows
 
             deferred_engram_prefetch_targets: list[tuple[int, typing.Any]] = []
             if (
@@ -2553,33 +2498,21 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                     boundary_indices,
                                 )
                             )
-                    if self.glp is not None:
-                        glp_layers = getattr(self.glp, "layers", None)
-                        if glp_layers is None or idx in glp_layers:
-                            if isinstance(hidden_states, DirectRocePending):
-                                if _glp_steers_layer(self.glp, idx):
-                                    hidden_states = hidden_states.materialize()
-                                    if residual is not None and residual.is_cuda:
-                                        kernels.wait_sinkhorn(residual.device)
-                                    self.glp.steer(
-                                        idx,
-                                        hidden_states,
-                                        residual,
-                                        post_mix,
-                                        res_mix,
-                                        steer_rows,
-                                    )
-                            else:
-                                if residual is not None and residual.is_cuda:
-                                    kernels.wait_sinkhorn(residual.device)
-                                self.glp.steer(
-                                    idx,
-                                    hidden_states,
-                                    residual,
-                                    post_mix,
-                                    res_mix,
-                                    steer_rows,
-                                )
+                    if _glp_active:
+                        # Only a steered step reads the write here: finish() and
+                        # sum() on an idle one cost a pass over every rank's parts.
+                        if isinstance(hidden_states, DirectRocePending):
+                            hidden_states = hidden_states.materialize()
+                        if residual is not None and residual.is_cuda:
+                            kernels.wait_sinkhorn(residual.device)
+                        self.glp.steer(
+                            idx,
+                            hidden_states,
+                            residual,
+                            post_mix,
+                            res_mix,
+                            steer_rows,
+                        )
                     if idx + 1 in self.aux_hidden_state_layers:
                         # Reconstruct the aux hidden state for draft models
                         aux_out = (
@@ -2795,10 +2728,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if active_segment is not None:
                 self._paused_prefill_carry = None
             l2_prefetch.join()
-            last_rank = get_pp_group().is_last_rank
             rows_here = sp is None and not decoder_compacted
             columns: torch.Tensor | None = None
-            if last_rank and self._sink_columns is not None:
+            if self._sink_columns is not None:
                 local_tokens = (
                     residual.shape[0]
                     if residual is not None
@@ -2817,23 +2749,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 )
             fused_final_collapse_norm = (
                 layer is not None
-                and last_rank
                 and self.end_layer not in self.aux_hidden_state_layers
                 and callable(getattr(layer.mhc, "post_collapse_norm", None))
             )
             fused_final_collapse = (
                 not fused_final_collapse_norm
                 and layer is not None
-                and last_rank
                 and self.end_layer not in self.aux_hidden_state_layers
                 and self._sink_columns is None
                 and callable(getattr(layer.mhc, "post_collapse", None))
             )
-            out = (
-                self._graph_out(None, full_num_tokens)
-                if last_rank and rows_here
-                else None
-            )
+            out = self._graph_out(None, full_num_tokens) if rows_here else None
             if fused_final_collapse_norm:
                 hidden_states = layer.mhc.post_collapse_norm(
                     hidden_states,
@@ -2862,18 +2788,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         hidden_states, residual, post_mix, res_mix
                     )
                 del final_aux_recon, residual, post_mix, res_mix
-
-            if not last_rank:
-                if sp is not None:
-                    hidden_states, pre_mix = sp.gather_many(hidden_states, pre_mix)
-                if decoder_compacted:
-                    hidden_states = scatter_rows(
-                        hidden_states, ced_indices, full_num_tokens
-                    )
-                    pre_mix = scatter_rows(pre_mix, ced_indices, full_num_tokens)
-                tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
-                tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
-                return IntermediateTensors(tensors)
 
             # Collapse the hc copies with the pre-mix from the last layer's FFN
             # mixes — the mix the reference applies via
@@ -2911,7 +2825,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if (
                 not getattr(self, "_sink_bos_captured", True)
                 and self._sink_bos_hidden is not None
-                and last_rank
                 and input_ids is not None
                 and positions is not None
                 and positions.shape[0] > 0
@@ -2925,12 +2838,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     h0 = hidden_states[0].float()
                     self._sink_bos_hidden.copy_(h0 / h0.norm().clamp_min(1e-12))
                     self._sink_bos_captured = True
-            if not get_pp_group().is_first_rank:
-                remote_aux = self.collect_remote_aux_hidden_states(
-                    intermediate_tensors
-                )
-                if remote_aux:
-                    aux_hidden_states = remote_aux + aux_hidden_states
             if len(aux_hidden_states) > 0:
                 return hidden_states, aux_hidden_states
             return hidden_states
@@ -2941,6 +2848,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.lite_moe.set_active_rows(None)
             if hasattr(self, "_active_prefill_segment"):
                 self._active_prefill_segment = None
+            if hasattr(self, "_restored_prompt_row"):
+                self._restored_prompt_row = None
             if hasattr(self, "_staged_engram_layers_for_step"):
                 self._staged_engram_layers_for_step = None
             if hasattr(self, "_deferred_engram_early"):
@@ -2986,8 +2895,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 logger.warning_once("Skipping non-text weight: %s", name)
                 continue
             if ".engram.embed_tokens." in name:
-                if is_pp_missing_parameter(name, self):
-                    continue
                 module_name, _, leaf = name.rpartition(".")
                 embedding = self.get_submodule(module_name)
                 loaded_params.update(
@@ -3020,8 +2927,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     if weight_name not in name:
                         continue
                     name_mapped = name.replace(weight_name, param_name)
-                    if is_pp_missing_parameter(name_mapped, self):
-                        continue
                     param = params_dict[name_mapped]
                     # We should ask the weight loader to return success or not
                     # here since otherwise we may skip experts with other
@@ -3047,8 +2952,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     continue
                 name = name.replace(weight_name, param_name)
 
-                if is_pp_missing_parameter(name, self):
-                    break
                 if name not in params_dict:
                     head, _, leaf = name.rpartition(".")
                     suffixed = f"{head}.base_layer.{leaf}"
@@ -3061,8 +2964,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 break
             else:
                 if "attn_sink" in name:
-                    if is_pp_missing_parameter(name, self):
-                        continue
                     sink_rank = attn_sink_shard_ranks.get(name, tp_rank)
                     sink_start = n_local_head * sink_rank
                     sink_end = n_local_head * (sink_rank + 1)
@@ -3072,8 +2973,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     loaded_params.add(name)
                     continue
                 else:
-                    if is_pp_missing_parameter(name, self):
-                        continue
                     # Non-LoRA params on a LoRA-wrapped module live at
                     # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
                     if name not in params_dict:
@@ -3101,7 +3000,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
 
     def finalize_mhc_broadcast_weights(self) -> None:
-        if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
+        if self.start_layer >= self.end_layer:
             return
         layer = self.layers[self.start_layer]
         if isinstance(layer, DeepseekV4DecoderLayer):
@@ -3141,9 +3040,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if slot_target > 0 and slot_target >= num_experts:
             return None
 
-        from spark_ds41.expert_slots.hotlist import (
-            load_expert_hotlist,
-        )
+        from spark_ds41.expert_slots.hotlist import load_expert_hotlist
         from spark_ds41.expert_slots import (
             ExpertDiskCache,
             ExpertPackMeta,
@@ -3190,14 +3087,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             total_slot_budget = avg_slots * len(moe_entries)
 
         dynamic_req = EXPERT_DYNAMIC_SLOTS
-        static_override = eo.static_slots
-        budgets = plan_layer_slot_budgets(
-            layer_biases,
-            total_slot_budget,
-            min_slots_per_layer=min(64, num_experts),
-            max_slots_per_layer=num_experts,
-            dynamic_slots_per_layer=dynamic_req,
-        )
 
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -3216,63 +3105,40 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         cache_dir = cache_root / model_tag / f"tp{tp_size}-rank{tp_rank}"
         disk_cache = ExpertDiskCache(cache_dir)
 
-        half_life = eo.half_life
         protect_rows = eo.prefill_protect_rows
-
-        hotlist_spec = eo.hotlist
-        hotlist_mode = eo.hotlist_mode
-        hotlist_by_layer = (
-            load_expert_hotlist(hotlist_spec, num_experts) if hotlist_spec else {}
+        hotlist_by_layer = load_expert_hotlist(num_experts)
+        logger.info(
+            "Loaded DS4.1 expert hotlist (%d/%d layers)",
+            len(hotlist_by_layer),
+            len(moe_entries),
         )
-        if hotlist_by_layer:
-            logger.info(
-                "Loaded DS4.1 expert hotlist %r (%d/%d layers, mode=%s)",
-                hotlist_spec,
-                len(hotlist_by_layer),
-                len(moe_entries),
-                hotlist_mode,
-            )
 
-        use_global_pool = eo.global_pool
-        global_slots_override = eo.global_slots
-        offload_dspark = eo.offload_dspark
-
-        pool = None
-        if use_global_pool:
-            pool_total_slots = (
-                global_slots_override if global_slots_override > 0 else total_slot_budget
-            )
-            dspark_slots = eo.dspark_slots
-            dspark_reserve = (
-                min(pool_total_slots // 6, 3 * dspark_slots) if offload_dspark else 0
-            )
-            init_target_budget = max(len(moe_entries), pool_total_slots - dspark_reserve)
-            budgets = plan_layer_slot_budgets(
-                layer_biases,
-                init_target_budget,
-                min_slots_per_layer=min(32, num_experts),
-                max_slots_per_layer=num_experts,
-                dynamic_slots_per_layer=dynamic_req,
-            )
-            pool = GlobalExpertSlotPool(
-                meta_template,
-                total_slots=pool_total_slots,
-                half_life_steps=half_life,
-                prefill_protect_rows=protect_rows,
-                disk_cache=disk_cache,
-                cache_dir=cache_dir,
-                model_tag=model_tag,
-                revision=revision,
-                tp_size=tp_size,
-                tp_rank=tp_rank,
-                allocate_on_init=False,
-                defer_allocation=True,
-                lookahead_cap=eo.lookahead_cap,
-                lru_window_frac=eo.lru_window_frac,
-            )
-            GlobalExpertSlotPool.set_active_pool(pool)
-        else:
-            GlobalExpertSlotPool.set_active_pool(None)
+        pool_total_slots = eo.global_slots if eo.global_slots > 0 else total_slot_budget
+        dspark_reserve = (
+            min(pool_total_slots // 6, 3 * eo.dspark_slots) if eo.offload_dspark else 0
+        )
+        budgets = plan_layer_slot_budgets(
+            layer_biases,
+            max(len(moe_entries), pool_total_slots - dspark_reserve),
+            min_slots_per_layer=min(32, num_experts),
+            max_slots_per_layer=num_experts,
+            dynamic_slots_per_layer=dynamic_req,
+        )
+        pool = GlobalExpertSlotPool(
+            meta_template,
+            total_slots=pool_total_slots,
+            half_life_steps=EXPERT_HALF_LIFE_STEPS,
+            prefill_protect_rows=protect_rows,
+            disk_cache=disk_cache,
+            cache_dir=cache_dir,
+            model_tag=model_tag,
+            revision=revision,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            allocate_on_init=False,
+            defer_allocation=True,
+        )
+        GlobalExpertSlotPool.set_active_pool(pool)
 
         from vllm.compilation.breakable_cudagraph import (
             is_breakable_cudagraph_enabled,
@@ -3318,7 +3184,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             se.forward = _lazy_forward
             se.peek_output = _lazy_peek_output
 
-        for (layer_idx, layer, routed, _), bias, (num_slots, static_slots) in zip(
+        for (layer_idx, layer, routed, _), bias, (num_slots, _) in zip(
             moe_entries, layer_biases, budgets
         ):
             if breakable_cg:
@@ -3327,10 +3193,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     if getattr(se, "_stream", None) is not None:
                         se._stream = None
                     _install_deferred_slot_cache_shared(se)
-            if static_override >= 0:
-                static_slots = min(num_slots, static_override)
             hl_counts = hotlist_by_layer.get(layer_idx)
-            if hl_counts is not None and hotlist_mode == "pure":
+            if hl_counts is not None:
                 initial_experts = [
                     idx
                     for idx, _ in sorted(
@@ -3343,13 +3207,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             routed.slot_cache_config = {
                 "global_pool": pool,
                 "initial_slot_count": int(num_slots),
-                "num_slots": int(num_slots),
-                "static_slots": int(static_slots),
                 "initial_experts": initial_experts,
                 "router_bias": bias,
-                "gate_weight": None,
-                "half_life_steps": half_life,
-                "prefill_protect_rows": protect_rows,
                 "pack_path": str(cache_dir / f"layer_{layer_idx:03d}.bin"),
                 "disk_cache": disk_cache,
                 "checkpoint_key": f"{model_tag}:{revision}:tp{tp_size}:r{tp_rank}:layer{layer_idx}",
@@ -3359,13 +3218,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         slot_counts = [n for n, _ in budgets]
         logger.info(
             "Configured DS4.1 expert slot cache across %d MoE layers (E=%d, tp=%d/%d, "
-            "mode=%s, total_slots=%d, init_min=%d, init_max=%d, dynamic_req=%d, dir=%s)",
+            "total_slots=%d, init_min=%d, init_max=%d, dynamic_req=%d, dir=%s)",
             len(moe_entries),
             num_experts,
             tp_rank,
             tp_size,
-            "global_pool" if pool is not None else "per_layer",
-            pool.total_slots if pool is not None else sum(slot_counts),
+            pool.total_slots,
             min(slot_counts),
             max(slot_counts),
             dynamic_req,
@@ -3389,7 +3247,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         from spark_ds41.cluster_features import get_expert_offload_config
 
         eo = get_expert_offload_config(getattr(self, "_vllm_config", None))
-        if not eo.lookahead:
+        if not eo.enabled:
             return
 
         moe_entries = list(self._iter_slot_cached_moe_layers())
@@ -3444,12 +3302,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 gate_w = (
                     gate_w.detach().to(torch.float32) * ratio.unsqueeze(0)
                 ).to(gate_w.dtype)
-            top_k = max(1, min(8, eo.lookahead_topk))
             bias = getattr(next_gate, "e_score_correction_bias", None)
             predictor = RouterLookaheadPredictor(
                 gate_w,
                 bias,
-                top_k=top_k,
+                top_k=EXPERT_LOOKAHEAD_TOP_K,
                 max_rows=max(int(protect_rows), 128),
             )
             prev_fused._next_lookahead = (predictor, next_cache)
@@ -3499,35 +3356,29 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        if get_pp_group().is_last_rank:
-            from spark_ds41.worker.packed_bf16 import packed_bf16_supported
+        from spark_ds41.worker.packed_bf16 import packed_bf16_supported
 
-            params_dtype = getattr(
-                getattr(vllm_config, "model_config", None),
-                "dtype",
-                torch.get_default_dtype(),
-            )
-            use_packed_lm_head = (
-                getattr(
-                    getattr(vllm_config, "kernel_config", None),
-                    "linear_backend",
-                    None,
-                )
-                == "tilelang"
-                and packed_bf16_supported(config.hidden_size, params_dtype)
-            )
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                prefix=maybe_prefix(prefix, "lm_head"),
-                lm_head_quantization="packed_bf16" if use_packed_lm_head else None,
-            )
-        else:
-            self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config.vocab_size)
-        self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
-            self.model.make_empty_intermediate_tensors
+        params_dtype = getattr(
+            getattr(vllm_config, "model_config", None),
+            "dtype",
+            torch.get_default_dtype(),
         )
+        use_packed_lm_head = (
+            getattr(
+                getattr(vllm_config, "kernel_config", None),
+                "linear_backend",
+                None,
+            )
+            == "tilelang"
+            and packed_bf16_supported(config.hidden_size, params_dtype)
+        )
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            prefix=maybe_prefix(prefix, "lm_head"),
+            lm_head_quantization="packed_bf16" if use_packed_lm_head else None,
+        )
+        self.logits_processor = LogitsProcessor(config.vocab_size)
         self.set_moe_parameters()
 
     def set_moe_parameters(self) -> None:
@@ -3537,8 +3388,6 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
         self.moe_mlp_layers: list[DeepseekV4MoE] = []
         example_moe: DeepseekV4MoE | None = None
         for layer in self.model.layers:
-            if isinstance(layer, PPMissingLayer):
-                continue
             if not isinstance(layer, DeepseekV4DecoderLayer):
                 continue
             if isinstance(layer.ffn, DeepseekV4MoE):
@@ -3596,6 +3445,11 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
     ) -> None:
         self.model.set_prefill_layer_segment(req_id, segment, is_final=is_final)
 
+    def restore_prompt_row(
+        self, req_id: str, hidden: torch.Tensor, columns: torch.Tensor | None
+    ) -> None:
+        self.model.restore_prompt_row(req_id, hidden, columns)
+
     def clear_paused_prefill(
         self, req_ids: Iterable[str] | None = None
     ) -> bool:
@@ -3608,11 +3462,11 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None = None,
+        intermediate_tensors: None = None,
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
         ced_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         hidden_states = self.model(
             input_ids,
             positions,

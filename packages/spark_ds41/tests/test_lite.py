@@ -65,14 +65,12 @@ class LitePolicyStdlibTest(unittest.TestCase):
         self.assertEqual(cfg.reasoning_effort, "low")
         self.assertEqual(cfg.thinking_token_budget, 512)
         self.assertEqual(cfg.generation_defaults_dict, {"temperature": 0.0})
-        self.assertTrue(cfg.speculative.relax_acceptance)
         self.assertEqual(cfg.speculative.relax_top_k, 4)
         self.assertAlmostEqual(cfg.speculative.relax_max_gap, 0.75)
         self.assertAlmostEqual(cfg.speculative.think_relax_max_gap, 0.35)
         self.assertEqual(cfg.speculative.anti_repeat_window, 512)
         self.assertAlmostEqual(cfg.speculative.dead_rows_tau or 0.0, 0.30)
-        self.assertAlmostEqual(cfg.speculative.gcouple_scale or 0.0, 0.80)
-        self.assertTrue(cfg.moe.enabled)
+        self.assertEqual(cfg.speculative.gcouple_scale, 2.0)
         self.assertEqual(
             (cfg.moe.anchor_top_k, cfg.moe.draft_top_k, cfg.moe.min_top_k),
             (4, 3, 2),
@@ -111,19 +109,18 @@ class LitePolicyStdlibTest(unittest.TestCase):
         self.assertIsNone(parsed_cleared.speculative.dead_rows_tau)
         self.assertIsNone(parsed_cleared.speculative.gcouple_scale)
 
-        # Flat technique switches parse cleanly in both on and off states.
+        # The two draft-width settings may be cleared; the approximations may not.
         flat_switches = lite.parse_lite_config(
             {
                 "enabled": True,
                 "served_model_name": LITE,
-                "moe": False,
-                "relax_acceptance": False,
+                "moe": True,
+                "relax_acceptance": True,
                 "dead_rows_tau": False,
                 "gcouple_scale": False,
             }
         )
-        self.assertFalse(flat_switches.moe.enabled)
-        self.assertFalse(flat_switches.speculative.relax_acceptance)
+        self.assertEqual(flat_switches.moe, lite.LiteMoEConfig())
         self.assertIsNone(flat_switches.speculative.dead_rows_tau)
         self.assertIsNone(flat_switches.speculative.gcouple_scale)
         self.assertIsNone(flat_switches.reasoning_effort)
@@ -143,17 +140,10 @@ class LitePolicyStdlibTest(unittest.TestCase):
                 "gcouple_scale": True,
             }
         )
-        self.assertTrue(flat_on.moe.enabled)
-        self.assertTrue(flat_on.speculative.relax_acceptance)
         self.assertIsInstance(flat_on.speculative.dead_rows_tau, float)
         self.assertIsInstance(flat_on.speculative.gcouple_scale, float)
         self.assertAlmostEqual(float(flat_on.speculative.dead_rows_tau), 0.30)
-        self.assertAlmostEqual(float(flat_on.speculative.gcouple_scale), 0.80)
-
-        spec_off = lite.parse_lite_config({"speculative": False})
-        self.assertFalse(spec_off.speculative.relax_acceptance)
-        self.assertIsNone(spec_off.speculative.dead_rows_tau)
-        self.assertIsNone(spec_off.speculative.gcouple_scale)
+        self.assertEqual(flat_on.speculative.gcouple_scale, 2.0)
 
     def test_parse_rejects_invalid_configs(self) -> None:
         bad_payloads = (
@@ -177,7 +167,11 @@ class LitePolicyStdlibTest(unittest.TestCase):
             {"speculative": {"gcouple_scale": 2.5}},
             {"speculative": {"cert_sampled": True}},
             {"speculative": {"cert_max_rows": 16}},
+            {"speculative": False},
             {"speculative": False, "relax_acceptance": True},
+            {"relax_acceptance": False},
+            {"moe": False},
+            {"moe": {"enabled": False}},
             {"relax_acceptance": False, "speculative": {"relax_acceptance": True}},
             {"moe": {"anchor_top_k": 3, "draft_top_k": 4}},
             {"moe": {"draft_top_k": 2, "min_top_k": 3}},
@@ -489,6 +483,13 @@ class LitePolicyStdlibTest(unittest.TestCase):
             ),
         )
         fake_batch = SimpleNamespace(idx_mapping_np=[0, 1], num_reqs=2)
+        # Resumed after preemption: a prefill chunk that emits nothing spends no pulse.
+        fake_batch.num_scheduled_tokens = [1, 32]
+        fake_batch.num_computed_prefill_tokens_np = [10, 0]
+        fake_batch.prefill_len_np = [10, 74]
+        sync_fn(fake_runner, fake_batch)
+        self.assertEqual(history, [])
+        fake_batch.num_computed_prefill_tokens_np = [10, 42]
         for _ in range(5):
             sync_fn(fake_runner, fake_batch)
         self.assertEqual(history, [{1}, {1}, {1}, set()])
@@ -709,6 +710,80 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
         pruner.maybe_prune(10, ids_case0, w_case0)
         self.assertTrue(torch.equal(ids_case0, orig_ids))
         self.assertTrue(torch.equal(w_case0, orig_w))
+
+    def _verify_one_near_tie_draft(self, history, prefill_len, **kwargs):
+        """One lite request, two rows: the draft 201 is 0.5 below the target 200."""
+        from spark_ds41.sampling.lite_greedy import lite_greedy_verify_reference
+
+        row = [10.0, 9.5, 8.0, 7.0, 200.0, 201.0, 202.0, 203.0]
+        sampled, num_sampled, num_rejected, _ = lite_greedy_verify_reference(
+            torch.tensor([row, row]),
+            torch.tensor([0, 201], dtype=torch.int32),
+            torch.tensor([0, 2], dtype=torch.int32),
+            1,
+            torch.tensor([len(history)], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int64),
+            torch.tensor([prefill_len], dtype=torch.int32),
+            torch.tensor([1], dtype=torch.int32),
+            torch.tensor([history], dtype=torch.int32),
+            torch.tensor([len(history)], dtype=torch.int32),
+            k=4,
+            **kwargs,
+        )
+        n = int(num_sampled[0])
+        return sampled[0, :n].tolist(), int(num_rejected[0])
+
+    def test_dead_row_cut_emits_the_target_not_a_relaxed_draft(self) -> None:
+        history = list(range(1000, 1020))
+        self.assertEqual(self._verify_one_near_tie_draft(history, 10), ([201, 200], 0))
+        cut = torch.tensor([0], dtype=torch.int32)
+        self.assertEqual(
+            self._verify_one_near_tie_draft(history, 10, dead_row_cut=cut), ([200], 1)
+        )
+
+    def test_long_tool_payload_and_reasoning_stay_guarded(self) -> None:
+        from spark_ds41.sampling.lite_greedy import (
+            DEFAULT_DSML_TOKEN_ID,
+            DEFAULT_THINK_END_ID,
+            DEFAULT_THINK_START_ID,
+        )
+
+        # The marker is the first generated token, 3,000 tokens before the draft.
+        prompt, payload = [5] * 10, list(range(1000, 4000))
+        for marker, relaxed in (
+            (DEFAULT_DSML_TOKEN_ID, False),
+            (DEFAULT_THINK_START_ID, False),
+            (DEFAULT_THINK_END_ID, True),
+        ):
+            tokens, _ = self._verify_one_near_tie_draft([*prompt, marker, *payload], 10)
+            self.assertEqual(tokens, [201, 200] if relaxed else [200])
+
+    def test_coupled_temperature_does_not_outlive_its_request(self) -> None:
+        if not HAS_VLLM:
+            self.skipTest("requires vLLM")
+        from spark_ds41.spec_decode.dspark import DSparkSpeculator
+
+        spec = object.__new__(DSparkSpeculator)
+        spec.draft_logits = None
+        spec._coupled_temperature = torch.zeros(2)
+        spec._has_coupled_temp = False
+        spec._lite_slot_mask = None
+        # Slot 0 samples with top_p; slot 1 has a temperature but is not in the step.
+        temps = np.array([0.8, 0.7], dtype=np.float32)
+        sampler = SimpleNamespace(
+            use_fp64_gumbel=False,
+            sampling_states=SimpleNamespace(
+                temperature=SimpleNamespace(gpu=torch.from_numpy(temps), np=temps)
+            ),
+            needs_full_vocab_logits_processing=np.array([True, False]),
+            get_logprobs_dims=lambda idx_np: None,
+        )
+        step = lambda slot: SimpleNamespace(idx_mapping_np=np.array([slot]))  # noqa: E731
+        spec._update_coupled_temperature(step(0), sampler)
+        # Slot 1 now goes to a greedy request: it must draft greedily.
+        temps[1] = 0.0
+        spec._update_coupled_temperature(step(1), sampler)
+        self.assertEqual(spec._coupled_temperature.tolist(), [0.0, 0.0])
 
     def test_guarded_near_tie_greedy_verification_mixed_batch_and_guards(self) -> None:
         from spark_ds41.sampling.lite_greedy import (
@@ -1168,8 +1243,8 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
         from spark_ds41.spec_decode.dspark import DSparkSpeculator
 
         # 2. Verify per-slot gcouple_scale isolation in DSparkSpeculator._update_coupled_temperature:
-        # stock T>0 stays at 1.0*T, lite T>0 scales to T/0.8, T==0 stays 0.0.
-        lite.configure_from_vllm_config(_vllm_cfg(True))
+        # stock T>0 drafts at T/2, lite T>0 at T/gcouple_scale, T==0 stays 0.0.
+        lite.configure_from_vllm_config(_vllm_cfg({"gcouple_scale": 0.8}))
         try:
             spec = object.__new__(DSparkSpeculator)
             spec.draft_logits = None
@@ -1194,11 +1269,30 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
             batch = SimpleNamespace(idx_mapping_np=np.array([0, 1, 2, 3], dtype=np.int32))
             spec._update_coupled_temperature(batch, sampler)
             coupled_t = spec._coupled_temperature.tolist()
-            self.assertAlmostEqual(coupled_t[0], 0.8, places=6)  # stock T=0.8 untouched!
-            self.assertAlmostEqual(coupled_t[1], 1.0, places=6)  # lite T=0.8 / 0.8 = 1.0!
+            self.assertAlmostEqual(coupled_t[0], 0.4, places=6)  # stock T=0.8 / 2
+            self.assertAlmostEqual(coupled_t[1], 1.0, places=6)  # lite T=0.8 / 0.8
             self.assertEqual(coupled_t[2], 0.0)  # lite T=0.0 -> 0.0
             self.assertEqual(coupled_t[3], 0.0)  # lite with top_p/penalties -> 0.0
             self.assertTrue(spec._has_coupled_temp)
+
+            # Switched off, lite's requests draft at their own temperature.
+            lite.configure_from_vllm_config(_vllm_cfg({"gcouple_scale": False}))
+            spec._update_coupled_temperature(batch, sampler)
+            self.assertAlmostEqual(spec._coupled_temperature.tolist()[1], 0.8, places=6)
+
+            # The default is one divisor for every slot, with or without lite's.
+            lite.configure_from_vllm_config(_vllm_cfg(True))
+            sampler.needs_full_vocab_logits_processing = np.zeros(4, dtype=np.bool_)
+            for lite_slots in ([False, True, True, True], [False] * 4):
+                spec._lite_slot_mask = np.array(lite_slots, dtype=np.bool_)
+                spec._update_coupled_temperature(batch, sampler)
+                np.testing.assert_allclose(
+                    spec._coupled_temperature.numpy(), temps_arr / 2, rtol=1e-6
+                )
+            spec._lite_slot_mask = np.array([False, True, True, True], dtype=np.bool_)
+            sampler.needs_full_vocab_logits_processing = np.array(
+                [False, False, False, True], dtype=np.bool_
+            )
 
             # When only slot 2 (T=0.0) and slot 3 (masked by ctrl_flags) are scheduled,
             # _has_coupled_temp is False so top2_branch_margin is preserved.
@@ -1218,7 +1312,7 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
             self.assertFalse(non_dspark_runner._coupled_verification_available())
 
             # P1 #3 guard: _verify_coupled populates an empty (num_reqs, 0) SinkAlternates
-            # when sink.rejection is True and sink.num_alternates == 0.
+            # when sink.num_alternates == 0.
             from unittest.mock import patch
 
             verify_runner = object.__new__(SparkModelRunnerMixin)
@@ -1242,7 +1336,6 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
                 total_len=SimpleNamespace(gpu=torch.tensor([6, 6], dtype=torch.int32)),
             )
             verify_runner.sink = SimpleNamespace(
-                rejection=True,
                 num_alternates=0,
                 num_candidates=1,
                 cut=lambda *a, **kw: None,
@@ -1252,20 +1345,23 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
                 compute_logits_local=lambda hs: torch.zeros((hs.shape[0], 32), dtype=torch.float32)
             )
             fake_head = SimpleNamespace(
-                shard_indices=SimpleNamespace(org_vocab_start_index=0, num_org_elements=32)
+                shard_indices=SimpleNamespace(org_vocab_start_index=0, num_org_elements=32),
+                packed_bf16_exponent_base=0,
             )
             verify_runner._language_model = lambda: SimpleNamespace(lm_head=fake_head)
-            verify_runner.model_state = SimpleNamespace(
-                _lite_cfg=lite.get_lite_config(),
-                lite_requests=SimpleNamespace(
-                    np=np.array([1, 1], dtype=np.int32),
-                    gpu=torch.tensor([1, 1], dtype=torch.int32),
-                ),
-                sync_lite_requests_device=lambda: None,
+            from spark_ds41.model.model_state import DeepseekV41ModelState
+
+            state = object.__new__(DeepseekV41ModelState)
+            state._lite_cfg = lite.get_lite_config()
+            state.lite_requests = SimpleNamespace(
+                np=np.array([0, 1], dtype=np.int32),
+                gpu=torch.tensor([0, 1], dtype=torch.int32),
             )
+            verify_runner.model_state = state
             for idx_arr, n_reqs in (
                 (np.array([0], dtype=np.int32), 1),
                 (np.array([0, 1], dtype=np.int32), 2),
+                (np.array([1, 0], dtype=np.int32), 2),
             ):
                 n_rows = 2 * n_reqs
                 v_batch = SimpleNamespace(
@@ -1303,6 +1399,12 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
                         ),
                     ),
                     patch(
+                        "spark_ds41.runner.mixin.vocab_parallel_coupled_pairs_from_head",
+                        side_effect=lambda *a, **kw: (
+                            (fake_pairs, fake_topk) if kw.get("top_k", 1) > 1 else fake_pairs
+                        ),
+                    ),
+                    patch(
                         "spark_ds41.runner.mixin.greedy_rejection_sample_fused",
                         return_value=(
                             torch.zeros((n_reqs, 2), dtype=torch.int64),
@@ -1319,9 +1421,14 @@ class LiteKernelReferenceAndIsolationTest(unittest.TestCase):
                             torch.zeros((n_reqs,), dtype=torch.int32),
                             None,
                         ),
-                    ),
+                    ) as lite_verify,
                 ):
                     out = verify_runner._verify_coupled(hs, v_batch, sink_flags=sink_flags)
+                if n_reqs == 2:
+                    lite_verify.assert_called_once()
+                    self.assertEqual(lite_verify.call_args.args[7].tolist(), [0, 1])
+                else:
+                    lite_verify.assert_not_called()
                 self.assertIsNotNone(out.sink_alternates)
                 self.assertEqual(tuple(out.sink_alternates.tokens.shape), (n_reqs, 0))
 
@@ -1498,6 +1605,59 @@ class LiteVllmSeamTest(unittest.TestCase):
         self.assertNotEqual(lite_keys, salted_keys)
         # Only block 0 needs the extra key (chaining isolates every subsequent block).
         self.assertEqual(generate_block_hash_extra_keys(lite_req, 16, 32, 0), (None, 0))
+
+    def test_direct_loader_sync_tp_after_direct_weight_load(self) -> None:
+        from unittest.mock import patch
+
+        from spark_ds41.direct_io.direct_loader import _sync_tp_after_direct_weight_load
+
+        gathered: list[tuple[object, object]] = []
+        sentinel_cpu_group = object()
+
+        def _ok_gather(out_list, val, group=None):
+            gathered.append((val, group))
+            out_list[:] = [None, None, None]
+
+        with (
+            patch("vllm.distributed.model_parallel_is_initialized", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "vllm.distributed.get_tp_group",
+                return_value=SimpleNamespace(world_size=3, cpu_group=sentinel_cpu_group),
+            ),
+            patch("torch.distributed.all_gather_object", side_effect=_ok_gather),
+        ):
+            _sync_tp_after_direct_weight_load(None)
+        self.assertEqual(gathered, [(None, sentinel_cpu_group)])
+
+        # A peer rank error aborts healthy ranks immediately instead of stranding them.
+        def _peer_err_gather(out_list, val, group=None):
+            out_list[:] = [None, "OSError: short read", None]
+
+        with (
+            patch("vllm.distributed.model_parallel_is_initialized", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "vllm.distributed.get_tp_group",
+                return_value=SimpleNamespace(world_size=3, cpu_group=sentinel_cpu_group),
+            ),
+            patch("torch.distributed.all_gather_object", side_effect=_peer_err_gather),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rank 1: OSError: short read"):
+                _sync_tp_after_direct_weight_load(None)
+
+        gathered.clear()
+        with (
+            patch("vllm.distributed.model_parallel_is_initialized", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "vllm.distributed.get_tp_group",
+                return_value=SimpleNamespace(world_size=1, cpu_group=sentinel_cpu_group),
+            ),
+            patch("torch.distributed.all_gather_object", side_effect=_ok_gather),
+        ):
+            _sync_tp_after_direct_weight_load(None)
+        self.assertEqual(gathered, [])
 
 
 @unittest.skipUnless(
@@ -1786,6 +1946,57 @@ class LiteTileLangCudaEquivalenceTest(unittest.TestCase):
         self.assertEqual(float(cert_nan_p1[1, 1].item()), 1.0)
         self.assertEqual(float(cert_nan_tk4[1, 4].item()), 1.0)
         self.assertTrue(torch.all(cert_nan_tk4[1, 1:4] == float("-inf")).item())
+
+    def test_coupled_screen_matches_full_head_at_every_screened_width(self) -> None:
+        from types import SimpleNamespace
+
+        from spark_ds41.sampling.tilelang_sampling import coupled_shard_pair_and_topk
+        from spark_ds41.tilelang.vocab import (
+            cert_max_rows,
+            pack_bf16_weight,
+            prepare_packed_head,
+            project_head,
+            project_head_coupled_pairs,
+        )
+
+        dev = torch.device("cuda")
+        torch.manual_seed(1443)
+        # K above two column groups, so each token tile runs its serving configuration.
+        n_vocab, k_dim = 1024, 1024
+        packed = pack_bf16_weight(
+            (torch.randn(n_vocab, k_dim, device=dev) * 0.15).to(torch.bfloat16)
+        )
+        layer = SimpleNamespace(
+            weight=packed.values,
+            weight_exception_rows=packed.exception_rows,
+            weight_exception_entries=packed.exception_entries,
+            weight_row_offsets=packed.row_offsets,
+            packed_bf16_in_features=k_dim,
+            packed_bf16_exponent_base=packed.exponent_base,
+            tilelang_vocab_dtype=torch.float32,
+        )
+        prepare_packed_head(layer, torch.float32)
+        temps = torch.tensor([0.0, 0.7, 1.0], dtype=torch.float32, device=dev)
+        seeds = torch.tensor([101, 20202, 99991], dtype=torch.int64, device=dev)
+        for rows in (16, 17, 32, 33, 48, cert_max_rows()):
+            x = (torch.randn(rows, k_dim, device=dev) * 0.5).to(torch.bfloat16)
+            slots = torch.arange(rows, dtype=torch.int64, device=dev) % 3
+            pos = torch.arange(10, 10 + rows, dtype=torch.int64, device=dev)
+            with self.subTest(rows=rows):
+                full = coupled_shard_pair_and_topk(
+                    project_head(layer, x), n_vocab, 1000, slots, temps, seeds, pos
+                )
+                screened = project_head_coupled_pairs(
+                    layer,
+                    x,
+                    vocab=n_vocab,
+                    vocab_start=1000,
+                    expanded_idx_mapping=slots,
+                    temperature=temps,
+                    seeds=seeds,
+                    pos=pos,
+                )
+                self.assertTrue(torch.equal(screened[:, :2], full[:, :2]))
 
 
 if __name__ == "__main__":

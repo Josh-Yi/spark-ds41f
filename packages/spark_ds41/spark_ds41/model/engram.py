@@ -35,6 +35,86 @@ from vllm.v1.worker.workspace import retain_cuda_graph_capture_resource
 _FP8_BLOCK_ROWS = 32
 
 
+def _roce_all_gather_chunk_rows(local_tensor: torch.Tensor, dim: int) -> int:
+    """Maximum rows per all-gather slice when ``local_tensor`` (2-D ``[T, C]``)
+    exceeds the one-shot RoCE capture slot (e.g. TP4 Engram WKV at 336..408 rows);
+    returns ``T`` when a single all-gather is accepted."""
+    num_tokens = local_tensor.shape[0]
+    if num_tokens <= 1 or not model_parallel_is_initialized():
+        return num_tokens
+    from vllm.distributed import get_tp_group
+
+    dev_comm = getattr(get_tp_group(), "device_communicator", None)
+    roce_comm = getattr(dev_comm, "roce_ar_comm", None)
+    if (
+        roce_comm is None
+        or getattr(roce_comm, "disabled", False)
+        or roce_comm.should_all_gather(local_tensor, dim)
+    ):
+        return num_tokens
+    row_bytes = (local_tensor.numel() // num_tokens) * local_tensor.element_size()
+    max_gather = int(getattr(roce_comm, "all_gather_max_bytes", 0))
+    if max_gather <= 0:
+        max_gather = int(getattr(roce_comm, "max_gather_bytes", 0))
+    if max_gather <= 0:
+        max_gather = int(getattr(roce_comm, "all_reduce_capacity_bytes", 0))
+    if max_gather <= 0 or row_bytes <= 0:
+        return num_tokens
+    max_rows = max(1, max_gather // row_bytes)
+    if max_rows >= num_tokens:
+        return num_tokens
+    chunks = -(-num_tokens // max_rows)
+    return min(max_rows, -(-num_tokens // chunks))
+
+
+def _gather_tp_cols(local_out: torch.Tensor, tp_size: int) -> torch.Tensor:
+    """All-gather ``local_out`` along its last dimension, slicing along rows when
+    a wide decode CUDA-graph shard exceeds the one-shot RoCE all-gather slot."""
+    flat = local_out.reshape(-1, local_out.shape[-1])
+    step = _roce_all_gather_chunk_rows(flat, -1)
+    if step >= flat.shape[0]:
+        return tensor_model_parallel_all_gather(local_out)
+    out = torch.empty(
+        (flat.shape[0], flat.shape[1] * tp_size),
+        dtype=local_out.dtype,
+        device=local_out.device,
+    )
+    for start in range(0, flat.shape[0], step):
+        stop = min(flat.shape[0], start + step)
+        out[start:stop].copy_(
+            tensor_model_parallel_all_gather(flat[start:stop].contiguous())
+        )
+    return out.view(*local_out.shape[:-1], flat.shape[1] * tp_size)
+
+
+def _gather_tp_blocked_kv(
+    local_kv: torch.Tensor, tp_size: int, block_cols: int
+) -> torch.Tensor:
+    """All-gather each rank's ``[T, C]`` Engram WKV block into ``[N, T, C]``,
+    slicing along ``T`` when a wide decode CUDA-graph shard exceeds the one-shot
+    RoCE all-gather slot."""
+    num_tokens = local_kv.shape[0]
+    step = _roce_all_gather_chunk_rows(local_kv, 0)
+    if step >= num_tokens:
+        return tensor_model_parallel_all_gather(local_kv, dim=0).view(
+            tp_size, num_tokens, block_cols
+        )
+    out = torch.empty(
+        (tp_size, num_tokens, block_cols),
+        dtype=local_kv.dtype,
+        device=local_kv.device,
+    )
+    for start in range(0, num_tokens, step):
+        stop = min(num_tokens, start + step)
+        gathered = tensor_model_parallel_all_gather(
+            local_kv[start:stop].contiguous(), dim=0
+        )
+        out[:, start:stop].copy_(
+            gathered.view(tp_size, stop - start, block_cols)
+        )
+    return out
+
+
 class _PaddedColumnParallelLinear(ColumnParallelLinear):
     """Column-parallel linear whose output need not divide by the TP size.
 
@@ -71,7 +151,7 @@ class _PaddedColumnParallelLinear(ColumnParallelLinear):
         if after_product is not None:
             after_product(input_.shape[0])
         if self.gather_output and self.tp_size > 1:
-            output = tensor_model_parallel_all_gather(output)
+            output = _gather_tp_cols(output, self.tp_size)
         if self.padded_output_size == self.logical_output_size:
             return output
         return output[..., : self.logical_output_size].contiguous().view(*output.shape[:-1], self.logical_output_size)
@@ -173,53 +253,93 @@ ENGRAM_IDS_TIMEOUT_S = (
 )
 # Tests only: delay every disk read, to show the forward waits for its rows.
 ENGRAM_READ_DELAY_S = 0.0
-# Debug only (off and free in serving): every row ID the host hashed early must equal
+# Tests only: every row ID the host hashed early must equal
 # the GPU's, or the step fails with both.
 ENGRAM_CHECK_EARLY_IDS = False
-# Debug only (off and free in serving: the wait kernel's timing is compiled in only
-# when set): every disk table's reader records each step's timeline, and the GPU each
-# wait's length; a thread appends them every few seconds to JSON lines in
-# ENGRAM_TIMELINE_DIR (<host>-tp<rank>-layer<id>.jsonl).
-ENGRAM_TIMELINE = os.environ.get("SPARK_DS41F_ENGRAM_TIMELINE", "0") == "1"
-ENGRAM_TIMELINE_DIR = "/cache/spark-ds41f/engram-timeline"
 ENGRAM_PACKED_DIR = os.environ.get("SPARK_DS41F_ENGRAM_PACKED_DIR", "/cache/spark-ds41f/engram-264-v1")
-ENGRAM_ROW_CACHE_ROWS: int = 262144
-_timeline_tables: list = []
+# Rows of each on-disk table a rank keeps in host memory. The default stands for "as
+# many as memory allows" (``_engram_row_cache_rows``); any other number is used as is.
+_DEFAULT_ROW_CACHE_ROWS = 262_144
+ENGRAM_ROW_CACHE_ROWS: int = int(
+    os.environ.get("SPARK_DS41F_ENGRAM_CACHE_ROWS", _DEFAULT_ROW_CACHE_ROWS)
+)
+_ROW_CACHE_SIZES = (262_144, 524_288, 1_048_576, 2_097_152, 4_194_304)
+# A cached row's weights, scales, tag and use counters (engram_rows/_row_plan.h).
+_ROW_CACHE_BYTES = 273.25
+# What must be left when the tables open, besides the KV cache. The rank has still to
+# allocate the drafter, the workspace and the graphs: up to 9.5 GiB on TP3 and 12.6 GiB
+# on TP4 at the lowest point of a boot. The startup guard stops an engine under 5 GiB.
+_ROW_CACHE_RESERVE_GIB = 18.5
 
 
-def _dump_timelines() -> None:
-    import contextlib
-    import json
-    import socket
-    import time
+def _fitting_row_cache_rows(headroom_gib: float, tables: int) -> int:
+    """The largest cache size whose ``tables`` caches fit in ``headroom_gib``."""
+    return max(
+        (
+            rows
+            for rows in _ROW_CACHE_SIZES
+            if rows * _ROW_CACHE_BYTES * tables <= headroom_gib * 2**30
+        ),
+        default=_DEFAULT_ROW_CACHE_ROWS,
+    )
 
-    with contextlib.suppress(Exception):
-        from spark_ds41.worker.cpu_affinity import (
-            pin_current_thread_for_worker_helper,
+
+@lru_cache(maxsize=1)
+def _auto_row_cache_rows() -> int:
+    """This rank's row cache size, chosen from free memory once, when its first table
+    opens: a table opened after it must not see less memory and get a smaller cache."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    from spark_ds41.cluster_features import get_expert_offload_config
+    from spark_ds41.direct_io import direct_loader
+    from spark_ds41.tilelang.prepare import available_memory_gib
+    from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+    config = get_current_vllm_config_or_none()
+    if get_expert_offload_config(config).enabled:
+        # Expert-offload shapes (TP1, TP2) open Layer 1's Engram table while
+        # MemAvailable still holds the unallocated GPU expert slot pool (~85 GiB
+        # on TP1), so free memory at table open is not spare headroom.
+        logger.info(
+            "Engram row cache: cache_rows=%d per table (expert_offload enabled)",
+            _DEFAULT_ROW_CACHE_ROWS,
         )
+        return _DEFAULT_ROW_CACHE_ROWS
+    kv_bytes = getattr(
+        getattr(config, "cache_config", None), "kv_cache_memory_bytes", None
+    )
+    # The tables open while the weights are processed. What the allocator caches and what
+    # the loader holds back for the drafter's large pages are both free soon after.
+    reclaim_uma_memory()
+    available_gib = available_memory_gib()
+    if not kv_bytes or available_gib is None:
+        # The memory left after the KV cache is not known yet.
+        return _DEFAULT_ROW_CACHE_ROWS
+    held_gib = direct_loader.held_sponge_bytes() / 2**30
+    kv_gib = kv_bytes / 2**30
+    tables = len(config.model_config.hf_text_config.engram_layer_ids)
+    rows = _fitting_row_cache_rows(
+        available_gib + held_gib - kv_gib - _ROW_CACHE_RESERVE_GIB, tables
+    )
+    logger.info(
+        "Engram row cache: cache_rows=%d per table, %.2f GiB for %d tables "
+        "(MemAvailable %.1f GiB and %.1f GiB held by the loader, KV cache %.2f GiB, "
+        "reserve %.1f GiB)",
+        rows,
+        rows * _ROW_CACHE_BYTES * tables / 2**30,
+        tables,
+        available_gib,
+        held_gib,
+        kv_gib,
+        _ROW_CACHE_RESERVE_GIB,
+    )
+    return rows
 
-        pin_current_thread_for_worker_helper("engram-timeline")
-    os.makedirs(ENGRAM_TIMELINE_DIR, exist_ok=True)
-    host = socket.gethostname()
-    while True:
-        time.sleep(5)
-        for rows, rank, layer in list(_timeline_tables):
-            records = rows.timeline()
-            if records:
-                name = f"{host}-tp{rank}-layer{layer}.jsonl"
-                path = os.path.join(ENGRAM_TIMELINE_DIR, name)
-                with open(path, "a") as out:
-                    out.writelines(json.dumps(record) + "\n" for record in records)
 
-
-def _record_timeline(rows, rank: int, layer: int) -> None:
-    if not _timeline_tables:
-        import threading
-
-        threading.Thread(
-            target=_dump_timelines, name="engram-timeline", daemon=True
-        ).start()
-    _timeline_tables.append((rows, rank, layer))
+def _engram_row_cache_rows() -> int:
+    if ENGRAM_ROW_CACHE_ROWS != _DEFAULT_ROW_CACHE_ROWS:
+        return ENGRAM_ROW_CACHE_ROWS
+    return _auto_row_cache_rows()
 
 
 @lru_cache(maxsize=2)
@@ -381,9 +501,7 @@ def _read_table_rows(destination, source, start):
     # bounded syscall size also handles tables larger than Linux's read limit.
     start_byte = source.offset + start * row_bytes
     drop_cache = (
-        os.environ.get("SPARK_DS41F_ENGRAM_DROP_PAGE_CACHE", "1") != "0"
-        and hasattr(os, "posix_fadvise")
-        and hasattr(os, "POSIX_FADV_DONTNEED")
+        hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
     )
     with open(source.path, "rb", buffering=0) as checkpoint:
         fd = checkpoint.fileno()
@@ -506,6 +624,19 @@ def interleaved_sp_rows(local: torch.Tensor, sp_rows) -> torch.Tensor:
     if rows.shape[1] == 24 * 256:
         return rows
     return rows[:, : 24 * 256].contiguous().view(real, 24 * 256)
+
+
+def _is_banded(previous_output) -> bool:
+    """Whether the previous layer's output is still column bands in the exchange
+    arena (``SPRows.project_exchange_banded``): ``(bands, world, L, band_H)``."""
+    if previous_output is None or isinstance(previous_output, torch.Tensor):
+        return False
+    from spark_ds41.tilelang.collectives import RankOrderParts
+
+    return (
+        isinstance(previous_output, RankOrderParts)
+        and previous_output.packed.ndim == 4
+    )
 
 
 def _engram_packed_source_digest(
@@ -787,14 +918,11 @@ class ParallelEngramEmbedding(nn.Module):
             raise ValueError(
                 "Disk Engram needs the table's weight and scale planes, once each"
             )
-        rows_timeout_s = ENGRAM_ROWS_TIMEOUT_S
-        try:
-            from spark_ds41.expert_slots import get_expert_offload_config
+        from spark_ds41.cluster_features import get_expert_offload_config
 
-            if get_expert_offload_config().enabled:
-                rows_timeout_s = max(60.0, float(rows_timeout_s))
-        except Exception:  # noqa: BLE001
-            pass
+        rows_timeout_s = ENGRAM_ROWS_TIMEOUT_S
+        if get_expert_offload_config().enabled:
+            rows_timeout_s = max(60.0, rows_timeout_s)
         rows = EngramDiskRows(
             device=self.caps.device,
             table_rows=self.table_rows,
@@ -803,8 +931,7 @@ class ParallelEngramEmbedding(nn.Module):
             rows_timeout_s=rows_timeout_s,
             delay_s=ENGRAM_READ_DELAY_S,
             check_early=ENGRAM_CHECK_EARLY_IDS,
-            timeline=ENGRAM_TIMELINE,
-            cache_rows=ENGRAM_ROW_CACHE_ROWS,
+            cache_rows=_engram_row_cache_rows(),
         )
         weight_path, weight_offset = next(
             (p, off) for p, off, s in self._disk_sources if not s
@@ -905,8 +1032,6 @@ class ParallelEngramEmbedding(nn.Module):
             for path, offset, scale in self._disk_sources:
                 rows.add_source(path, offset, scale=scale)
         self.disk_rows = rows
-        if ENGRAM_TIMELINE:
-            _record_timeline(rows, self.caps.tp_rank, self.caps.layer_id)
 
     def share_hashes(self, hashes, num_tokens):
         """Read each step's row IDs (``hashes`` [max_tokens, 24], contiguous) and live
@@ -958,6 +1083,35 @@ class ParallelEngramEmbedding(nn.Module):
 
     def lookup(self, indices, out, *, clear_tail: bool = True):
         self.lookup_native(indices, out, clear_tail=clear_tail)
+
+
+def _sync_tp_after_engram_disk_open(error: str | None = None) -> None:
+    """Align TP ranks over Gloo after disk Engram table opening/packing so
+    asymmetric cold-pack vs cache-reuse latency cannot trip RDMA timeouts
+    in ``wkv.gather_sp_shards()``."""
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group
+
+    if not model_parallel_is_initialized() or not dist.is_initialized():
+        return
+    tp_group = get_tp_group()
+    world_size = int(getattr(tp_group, "world_size", 1) or 1)
+    if world_size <= 1:
+        return
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is None:
+        return
+    outcomes: list[str | None] = [None] * world_size
+    dist.all_gather_object(outcomes, error, group=cpu_group)
+    if error is None:
+        failures = [
+            f"rank {idx}: {msg}" for idx, msg in enumerate(outcomes) if msg
+        ]
+        if failures:
+            raise RuntimeError(
+                "peer TP rank failed during Engram disk setup: "
+                + "; ".join(failures)
+            )
 
 
 class Engram(nn.Module):
@@ -1142,7 +1296,16 @@ class Engram(nn.Module):
         self.norm_weights.copy_(
             (self.q_weight.float() * self.k_weight.float()).flatten()
         )
-        self.embed_tokens.open_disk_rows()
+        sync_disk = getattr(self.embed_tokens, "table_memory", None) == "disk"
+        try:
+            self.embed_tokens.open_disk_rows()
+        except BaseException as exc:
+            if sync_disk and not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                with suppress(Exception):
+                    _sync_tp_after_engram_disk_open(f"{type(exc).__name__}: {exc}")
+            raise
+        if sync_disk:
+            _sync_tp_after_engram_disk_open(None)
         sequence_parallel = (
             0 < self.prefill_sp_min_rows <= self.embed_tokens.caps.max_tokens
         )
@@ -1258,6 +1421,10 @@ class Engram(nn.Module):
                 not self._disk_prepared or self._disk_prepared_tokens < num_tokens
             ):
                 raise RuntimeError("Disk Engram output is not prepared")
+            if sp_rows is not None and _is_banded(previous_output):
+                # Joining the ranks' rows below reuses the memory the previous
+                # layer's bands lie in. Prefetched rows were joined before them.
+                previous_output = sp_rows.release_bands(previous_output)
             if self.embed_tokens.table_memory == "disk":
                 self.embed_tokens.gather_rows(self.staged_rows[:num_tokens])
         # With a column-parallel projection, kv is every rank's column block of
@@ -1349,9 +1516,7 @@ class Engram(nn.Module):
             if self.l2_prefetch_after_projection is not None:
                 self.l2_prefetch_after_projection(num_tokens)
             prepare_local()
-            kv = tensor_model_parallel_all_gather(local_kv, dim=0).view(
-                self.wkv.tp_size, num_tokens, block_cols
-            )
+            kv = _gather_tp_blocked_kv(local_kv, self.wkv.tp_size, block_cols)
             del local_kv
             kv_start = 0
         elif blocked:

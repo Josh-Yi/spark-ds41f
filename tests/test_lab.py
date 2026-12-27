@@ -515,7 +515,9 @@ class ProductionProfileTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertTrue(lab.boot("experiments/x/cluster-tp4-candidate.json", dry=True))
             self.assertFalse(lab.boot("config/cluster.json", dry=True))
-        self.assertIn("--cluster-config experiments/x/cluster-tp4-candidate.json cluster start --replace --change-shape --apply",
+        # An arm never starts with the conversations of the boot before it.
+        self.assertIn("--cluster-config experiments/x/cluster-tp4-candidate.json cluster start --replace --change-shape "
+                      "--empty-kv-cache --apply",
                       out.getvalue())
         self.assertIn("lab windows require the promoted node topology (experiments/2026-10-14-one-recipe/tp4-r6k-production.json)", out.getvalue())
         self.assertEqual(out.getvalue().count("cluster start"), 1)
@@ -567,6 +569,20 @@ class ProductionProfileTest(unittest.TestCase):
         self.assertIn("dgx4: container is not running", message)
         idle.assert_not_called()
         self.assertFalse(lab.HOLD.exists())
+
+    def test_a_hold_that_appears_during_the_checks_is_left_alone(self) -> None:
+        for path in (lab.HOLD, lab.LEGACY_HOLD):
+            with self.subTest(path=path.name), \
+                    mock.patch.object(lab, "published_problems", return_value=[]), \
+                    mock.patch.object(lab, "production_live", return_value=True), \
+                    mock.patch.object(lab, "idle_for",
+                                      side_effect=lambda _: path.write_text('{"holder": "someone else"}') or True), \
+                    mock.patch.object(lab.subprocess, "Popen", side_effect=no_subprocesses):
+                with self.assertRaisesRegex(SystemExit, "taken by 'someone else' during the checks"):
+                    lab.window_open(30, "test")
+                self.assertEqual(path.read_text(), '{"holder": "someone else"}')
+                path.unlink()
+                self.assertEqual(sorted(p.name for p in lab.HOLD.parent.glob("*.claim")), [])
 
     def test_open_records_the_profile_and_hands_it_to_the_watchdog(self) -> None:
         lab.PRODUCTION_CONFIG = TP4
@@ -795,7 +811,7 @@ class PlanProblemsTest(unittest.TestCase):
                           "--label", "cand"])
         self.assertEqual(benches[1]["argv"][-2:], ["--corpus", "results/private/suites/s/cand/model.json.gz"])
         self.assertEqual(benches[0]["telemetry_out"], "results/private/determinism/s/suite-cand")
-        self.assertEqual(steps[-1]["argv"], ["scripts/sonar_table.py", "s", "cand", "base"])
+        self.assertEqual(steps[-1]["argv"], ["scripts/sonar_table.py", "--report-only", "s", "cand", "base"])
         self.assertTrue(all("fail_on_suite_error" not in step for step in benches))
         spec["jobs"][0]["fail_on_suite_error"] = True
         required = [step for step in lab.plan(spec) if step["kind"] == "cli"]
@@ -836,7 +852,9 @@ class PlanProblemsTest(unittest.TestCase):
         self.assertNotIn("--corpus", benches[3]["argv"])
         self.assertEqual(benches[3]["telemetry_out"], "results/private/determinism/s/suite-base-single-stream")
         tables = [s for s in steps if s["kind"] == "table"]
-        self.assertEqual([t["argv"][1] for t in tables], ["s", "s-single-stream"])
+        self.assertEqual([t["argv"][:3] for t in tables],
+                         [["scripts/sonar_table.py", "--report-only", "s"],
+                          ["scripts/sonar_table.py", "--report-only", "s-single-stream"]])
         self.assertEqual([t["out"] for t in tables],
                          ["results/private/lab/s-table.txt", "results/private/lab/s-single-stream-table.txt"])
 
@@ -1121,10 +1139,12 @@ class GpuClocksTest(unittest.TestCase):
 class QueueFailureTest(unittest.TestCase):
     """A failed job costs only itself in the queue; the window still ends on its own reasons."""
 
-    def _execute(self, close_on_failure: bool, should_close=None):
+    def _execute(self, close_on_failure: bool, should_close=None, verdicts=None):
         closed = []
         spec = {"run": "r", "experiment": "experiments/x", "jobs": []}
-        step = {"kind": "kernel", "bundles": [], "out": "results/private/lab/r"}
+        step = {"kind": "kernel", "bundles": [
+            {"bundle": "release", "node": n} for n in ("n1", "n2")
+        ], "out": "results/private/lab/r"}
         with mock.patch.object(lab, "plan", return_value=[step]), \
                 mock.patch.object(lab, "read_hold", return_value={"holder": "spark-lab: queue"}), \
                 mock.patch.object(lab, "hold_is_ours", return_value=True), \
@@ -1132,10 +1152,17 @@ class QueueFailureTest(unittest.TestCase):
                 mock.patch.object(lab, "production_configuration",
                                   return_value=({"host": {"home": "/h"}}, [], None)), \
                 mock.patch.object(lab, "beat"), mock.patch.object(lab, "log"), \
-                mock.patch.object(lab, "run_kernel_bundles", side_effect=RuntimeError("boom")), \
+                mock.patch.object(lab, "run_kernel_bundles", return_value=verdicts,
+                                  side_effect=RuntimeError("boom") if verdicts is None else None), \
                 mock.patch.object(lab, "window_close", side_effect=lambda reason, dry=False: closed.append(reason)):
             code = lab.execute(spec, dry=False, keep_open=True, close_on_failure=close_on_failure)
         return code, closed
+
+    def test_matching_failures_and_incomplete_verdicts_fail_the_job(self) -> None:
+        good = [{"bundle": "release", "node": n, "passed": True} for n in ("n1", "n2")]
+        self.assertEqual(self._execute(False, verdicts=good), (0, []))
+        for results in ([], good[:1], [dict(v, passed=False, failed=["vision"]) for v in good]):
+            self.assertEqual(self._execute(False, verdicts=results), (1, []))
 
     def test_queue_job_failure_keeps_the_window(self) -> None:
         code, closed = self._execute(close_on_failure=False)
@@ -1341,7 +1368,7 @@ class KernelLabTest(unittest.TestCase):
         verdict = lab.verdict_from_lines(failed, suite)
         self.assertFalse(verdict["passed"])
         self.assertEqual(verdict["failed"], ["tests/kernels/moe/test_x.py::test_a[1]"])
-        for lines in ([], ["===== 3 skipped in 1.0s ====="], ["===== 2 passed, 1 error in 3.0s ====="]):
+        for lines in ([], ["0 passed"], ["===== 3 skipped in 1.0s ====="], ["===== 2 passed, 1 error in 3.0s ====="]):
             with self.subTest(lines=lines):
                 self.assertFalse(lab.verdict_from_lines(lines, suite)["passed"])
         a = dict(lab.verdict_from_lines(failed, suite), bundle="b")
@@ -1425,6 +1452,11 @@ class StepFailureTest(unittest.TestCase):
                 self.assertEqual(close.call_count, int(required))
 
     def test_a_step_that_raises_fails_the_run_and_closes_the_window(self) -> None:
+        for error in (RuntimeError, SystemExit):
+            with self.subTest(error=error.__name__):
+                self.step_raises(error)
+
+    def step_raises(self, error) -> None:
         spec = {"experiment": "experiments/2026-09-29-determinism", "run": "t0",
                 "jobs": [{"kind": "kernel", "bundles": [{"bundle": "b/mhc", "node": "dgx2"}]}]}
         with mock.patch.object(lab, "read_hold", return_value={"holder": "test"}), \
@@ -1432,14 +1464,14 @@ class StepFailureTest(unittest.TestCase):
                 mock.patch.object(lab, "window_should_close", return_value=None), \
                 mock.patch.object(lab, "beat"), \
                 mock.patch.object(lab, "production_configuration", return_value=({"host": {"home": "/h"}}, {}, {})), \
-                mock.patch.object(lab, "container_running", return_value=False), \
-                mock.patch.object(lab, "run_kernel_bundles", side_effect=RuntimeError("cannot read dgx3")), \
+                mock.patch.object(lab, "running_anywhere", return_value=False), \
+                mock.patch.object(lab, "run_kernel_bundles", side_effect=error("cannot read dgx3")), \
                 mock.patch.object(lab, "window_close", return_value=True) as close, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = lab.execute(spec, dry=False, keep_open=True)
         self.assertEqual(code, 1)
         close.assert_called_once()
-        self.assertIn("raised RuntimeError: cannot read dgx3", close.call_args.args[0])
+        self.assertIn(f"raised {error.__name__}: cannot read dgx3", close.call_args.args[0])
 
 
     def test_a_failing_bench_ends_the_job_before_its_scripts(self) -> None:
@@ -1500,7 +1532,7 @@ class StepFailureTest(unittest.TestCase):
                 mock.patch.object(lab, "beat"), \
                 mock.patch.object(lab, "overlay_manifest", return_value=[]), \
                 mock.patch.object(lab, "start_memory_samplers", side_effect=lambda prefix: order.append(("start", prefix)) or ["s"]), \
-                mock.patch.object(lab, "boot", side_effect=lambda config: order.append(("boot", config)) or False), \
+                mock.patch.object(lab, "boot", side_effect=lambda config, keep_kv_cache: order.append(("boot", config)) or False), \
                 mock.patch.object(lab, "stop_memory_samplers", side_effect=lambda samplers: order.append(("stop", samplers))
                                   or {"dgx1": {"samples": 2, "min_available_gib": 5.2, "max_cached_gib": 0.4}}), \
                 mock.patch.object(lab, "save_engine_logs"), \
@@ -1752,6 +1784,17 @@ class ServingNameTest(unittest.TestCase):
         with mock.patch.object(lab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
             self.assertFalse(lab.container_running())
 
+    def test_an_engine_left_on_another_node_is_seen(self) -> None:
+        nodes = {"ssh_user": "u", "nodes": [{"name": f"dgx{i + 1}", "head": i == 0, "rank": i} for i in range(3)]}
+        for answers, running in (((0, ""), (0, "")), False), (((0, ""), (0, "abc\n")), True), (((0, ""), (255, "")), True):
+            with self.subTest(answers=answers), \
+                    mock.patch.object(lab, "nodes_config", return_value=nodes), \
+                    mock.patch.object(lab, "container_running", return_value=False), \
+                    mock.patch.object(lab.spark, "run_probe",
+                                      side_effect=[subprocess.CompletedProcess([], *answer) for answer in answers]) as probe:
+                self.assertEqual(lab.running_anywhere(), running)
+                self.assertEqual([call.args[1]["name"] for call in probe.call_args_list], ["dgx2", "dgx3"])
+
     def ps(self, output: str):
         return mock.patch.object(lab.spark, "run_ssh", return_value=subprocess.CompletedProcess([], 0, output, ""))
 
@@ -1764,7 +1807,8 @@ class ServingNameTest(unittest.TestCase):
             self.assertTrue(lab.boot("renamed.json"))
         self.assertEqual([call.args for call in cli.call_args_list], [
             ("--cluster-config", self.PREVIOUS, "cluster", "stop", "--apply", "--parallel"),
-            ("--cluster-config", "renamed.json", "cluster", "start", "--replace", "--change-shape", "--apply")])
+            ("--cluster-config", "renamed.json", "cluster", "start", "--replace", "--change-shape",
+             "--empty-kv-cache", "--apply")])
 
     def test_its_own_name_is_left_to_replace(self) -> None:
         with self.ps(f"dsv41-karmic-kraken\t{self.PREVIOUS}\n"), \
@@ -1806,7 +1850,7 @@ class ServingNameTest(unittest.TestCase):
         self.assertEqual([call.args for call in cli.call_args_list], [
             ("--cluster-config", self.PREVIOUS, "cluster", "stop", "--apply", "--parallel"),
             ("--cluster-config", lab.spark.DEFAULT_CLUSTER_CONFIG, "cluster", "start", "--replace",
-             "--change-shape", "--apply")])
+             "--change-shape", "--empty-kv-cache", "--apply")])
         self.assertIn(f"dsv41-karmic-kraken is serving (started from {self.PREVIOUS})", out.getvalue())
 
     def test_a_rank_that_records_no_profile_still_stops_the_boot(self) -> None:
@@ -1987,6 +2031,35 @@ class WindowCloseConcurrencyTest(unittest.TestCase):
         self.assertEqual(restored, [])
         self.assertTrue(lab.HOLD.exists())
 
+    def watch(self, restores: list) -> list[str]:
+        """Run the watchdog against these restore outcomes, a day passing at each pause."""
+        self._write_hold(window="dgx1-1000", heartbeat_at=1_000_000.0)
+
+        def a_day_passes(seconds: float) -> None:
+            hold = lab.read_hold()
+            hold["heartbeat"] = lab.new_hold(0, "test", at=1_000_000.0)["heartbeat"]
+            lab.write_json_atomic(lab.HOLD, hold)
+
+        with mock.patch.object(lab, "restore_production", side_effect=restores) as restore, \
+                mock.patch.object(lab.time, "sleep", side_effect=a_day_passes), \
+                mock.patch.object(lab, "log") as log:
+            lab.watchdog(lab.HEARTBEAT_MAX_AGE, once=False)
+        self.restores = restore.call_count
+        return [call.args[0] for call in log.call_args_list]
+
+    def test_watchdog_tries_again_after_a_failed_restore(self) -> None:
+        for first in (False, RuntimeError("docker"), SystemExit("another operation holds the cluster")):
+            with self.subTest(first=first):
+                self.watch([first, True])
+                self.assertEqual(self.restores, 2)
+                self.assertFalse(lab.HOLD.exists())
+
+    def test_watchdog_gives_up_after_its_attempts_and_keeps_the_hold(self) -> None:
+        lines = self.watch([False] * 10)
+        self.assertEqual(self.restores, lab.RESTORE_ATTEMPTS)
+        self.assertTrue(lab.HOLD.exists())
+        self.assertIn("giving up after 4 failed restores", lines[-1])
+
     def test_inflight_beat_blocked_on_lock_cannot_recreate_removed_hold(self) -> None:
         self._write_hold(window="dgx1-1000", heartbeat_at=1_000_000.0)
         orig_hold_lock = lab.hold_lock
@@ -2063,7 +2136,7 @@ class WindowCloseConcurrencyTest(unittest.TestCase):
                 mock.patch.object(lab, "window_should_close", return_value=None), \
                 mock.patch.object(lab, "plan_problems", return_value=[]), \
                 mock.patch.object(
-                    lab, "container_running", side_effect=lambda: not beating_started.wait(timeout=2.0)
+                    lab, "running_anywhere", side_effect=lambda: not beating_started.wait(timeout=2.0)
                 ), \
                 mock.patch.object(lab, "stop_cluster", return_value=True), \
                 mock.patch.object(lab, "beat", side_effect=fake_beat), \

@@ -66,7 +66,6 @@ def test_plan_rows_threshold():
 def _config(
     *,
     tp=3,
-    pp=1,
     capture=48,
     seqs=8,
     spec_tokens=5,
@@ -77,9 +76,7 @@ def _config(
         model_config=SimpleNamespace(
             get_hidden_size=lambda: hidden, dtype=torch.bfloat16
         ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp, pipeline_parallel_size=pp
-        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),
         scheduler_config=SimpleNamespace(max_num_seqs=seqs),
         max_decode_rows=seqs * (1 + (spec_tokens or 0)),
@@ -121,11 +118,8 @@ def test_resolve_min_rows(monkeypatch):
     assert sp_prefill.resolve_min_rows(_config()) == 49
     assert sp_prefill.resolve_min_rows(_config(capture=512)) == 513
     assert sp_prefill.resolve_min_rows(_config(capture=None, spec_tokens=None)) == 9
-    # Intra-stage TP sequence parallelism runs under PP > 1 when TP > 1.
-    assert sp_prefill.resolve_min_rows(_config(pp=2)) == 49
     for disabled in (
         _config(tp=1),
-        _config(tp=1, pp=2),
         _config(boundary=True),
     ):
         assert sp_prefill.resolve_min_rows(disabled) == 0
@@ -934,11 +928,6 @@ def test_model_forward_matches_full_rows(monkeypatch, num_tokens, use_embeds):
         sp_prefill.SPRows, "gather_mxfp8", _simulated_mxfp8_gather
     )
     world = _World(3)
-    monkeypatch.setattr(
-        native,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
     monkeypatch.setattr(native, "get_tensor_model_parallel_world_size", lambda: 3)
     monkeypatch.setattr(native, "get_tensor_model_parallel_rank", lambda: world.rank)
     monkeypatch.setattr(native.l2_prefetch, "ENABLED", False)
@@ -998,6 +987,110 @@ def test_model_forward_matches_full_rows(monkeypatch, num_tokens, use_embeds):
             torch.testing.assert_close(actual, value, rtol=1e-9, atol=1e-9)
 
 
+def test_overlap_halves_keep_mhc_chunks_whole():
+    from spark_ds41.model import kernels
+    from spark_ds41.tilelang import mhc
+
+    chunk = mhc._L2_CHUNK_ROWS
+    assert kernels._MHC_CHUNK_ROWS == chunk
+    launches = lambda rows: -(-rows // chunk)
+    for local in range(2048, 9217, chunk):
+        qa = kernels.ab_ffn_split(local)
+        assert launches(qa) + launches(local - qa) == launches(local), local
+        # Half A still does the larger share, and Half B enough to hide AG(A).
+        assert local - qa <= qa <= 2 * (local - qa), local
+    assert kernels.ab_ffn_split(4096) == 2560
+    assert kernels.ab_ffn_split(4608) == 3072
+    # A prompt's last chunk is rarely a whole number of chunks: as before.
+    assert kernels.ab_ffn_split(4032) == 2304
+    assert kernels.ab_ffn_split(3977) == 2304
+    assert kernels.ab_ffn_split(1024) == 512
+
+
+class _LoadedVector:
+    """A loaded GLP vector: every layer, and the attention write too."""
+
+    steer_attn_enabled = True
+    layers = (0, 1, 2)
+
+    def __init__(self, step_active):
+        self.step_active = step_active
+        self.steered = []
+
+    def step_rows(self, num_tokens):
+        return torch.zeros(num_tokens, dtype=torch.int32)
+
+    def steer_attn(self, layer, hidden_states, rows):
+        self.steered.append(("attn", layer))
+
+    def steer(self, layer, hidden_states, residual, post_mix, res_mix, rows):
+        self.steered.append(("fold", layer))
+
+
+@pytest.mark.parametrize("step_active", (False, True))
+def test_a_loaded_vector_costs_an_unsteered_prefill_nothing(monkeypatch, step_active):
+    """The half-A/half-B overlap asks whether the step steers, not whether a vector
+    is loaded, and an unsteered step never reads the layers' writes for steering."""
+    from spark_ds41.model import model as native
+
+    monkeypatch.setattr(sp_prefill.SPRows, "gather_mxfp8", _simulated_mxfp8_gather)
+    world = _World(3)
+    monkeypatch.setattr(native, "get_tensor_model_parallel_world_size", lambda: 3)
+    monkeypatch.setattr(native, "get_tensor_model_parallel_rank", lambda: world.rank)
+    monkeypatch.setattr(native.l2_prefetch, "ENABLED", False)
+    monkeypatch.setattr(
+        sp_prefill, "tensor_model_parallel_all_gather", world.all_gather
+    )
+    monkeypatch.setattr(
+        sp_prefill, "tensor_model_parallel_reduce_scatter", world.reduce_scatter
+    )
+    # Asked only when nothing else rules the overlap out; False keeps this CPU
+    # model on the path it can run.
+    asked = [0, 0, 0]
+
+    def can_overlap(sp_rows, mhc, ffn, residual):
+        asked[sp_rows.rank] += 1
+        return False
+
+    monkeypatch.setattr(native.kernels, "can_ab_ffn_sp", can_overlap)
+    table = torch.randn(16, 2, dtype=torch.float64)
+    ids = (torch.arange(11) * 7) % 16
+    positions = torch.arange(100, 111)
+
+    def run(vector):
+        target = SimpleNamespace(
+            embed_input_ids=lambda input_ids: table[input_ids],
+            embed_tokens=_Embedding(table, world),
+            prefill_sp_min_rows=4,
+            prefill_sp_unreduced=False,
+            disk_engram=False,
+            engram_hash=None,
+            start_layer=0,
+            end_layer=3,
+            ced_decoder_start=None,
+            layers=nn.ModuleList(_Layer(i, world, []) for i in range(3)),
+            aux_hidden_state_layers=set(),
+            _l2pf_ready=True,
+            _sink_columns=None,
+            _graph_out=lambda index, rows: None,
+            glp=vector,
+            norm=lambda hidden: hidden * 2,
+        )
+        return native.DeepseekV4Model.forward(target, ids, positions, None)
+
+    expected = world.run(lambda rank: run(None))
+    assert asked == [3, 3, 3]
+    asked[:] = [0, 0, 0]
+    vectors = [_LoadedVector(step_active) for _ in range(3)]
+    actual = world.run(lambda rank: run(vectors[rank]))
+    assert asked == ([0, 0, 0] if step_active else [3, 3, 3])
+    steered = [(kind, layer) for layer in range(3) for kind in ("attn", "fold")]
+    for vector in vectors:
+        assert vector.steered == (steered if step_active else [])
+    for output, reference in zip(actual, expected):
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+
+
 def test_dspark_fused_greedy_enabled_at_every_tp_size(monkeypatch):
     from spark_ds41.model import dspark
 
@@ -1016,11 +1109,6 @@ def test_model_forward_sp_sink_columns_with_rank_order_parts(monkeypatch):
         sp_prefill.SPRows, "gather_mxfp8", _simulated_mxfp8_gather
     )
     world = _World(3)
-    monkeypatch.setattr(
-        native,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
     monkeypatch.setattr(native, "get_tensor_model_parallel_world_size", lambda: 3)
     monkeypatch.setattr(native, "get_tensor_model_parallel_rank", lambda: world.rank)
     monkeypatch.setattr(native.l2_prefetch, "ENABLED", False)
@@ -1556,6 +1644,111 @@ def test_engram_sp_forward_bit_identical_blocked_and_replicated(
                 assert torch.equal(
                     out[real:].view(torch.int16), local_h[real:].view(torch.int16)
                 )
+
+
+@pytest.mark.parametrize("tokens", [16, 13])
+def test_engram_takes_the_bands_before_its_collectives_reuse_their_memory(
+    monkeypatch, tokens
+):
+    """The previous layer's column bands lie in DirectMesh's exchange arena. With
+    the table in memory (six to eight ranks) Engram's all-reduce and row exchange
+    are staged in the same arena, so the bands must be summed first, and no rank
+    may start the all-reduce before every rank has summed its own."""
+    pytest.importorskip("tilelang")
+    from spark_ds41.model import engram as engram_ops
+    from spark_ds41.tilelang import engram as tl_engram
+    from spark_ds41.tilelang import mhc as tl_mhc
+    from spark_ds41.tilelang.collectives import RankOrderParts
+
+    world, bands, band_width, block_cols, streams = 8, 2, 4, 3, 2
+    layout = sp_prefill.SPRows(tokens, world, 6)  # one pad row at 13 tokens
+    local, real = layout.local_rows, layout.real_rows
+    gen = torch.Generator().manual_seed(tokens)
+    arena = torch.randn(
+        (bands, world, local, band_width), generator=gen, dtype=torch.bfloat16
+    )
+    expected = RankOrderParts(arena.clone()).sum()
+    events = []
+
+    def collective(name, result):
+        # This rank's staging and the peers' writes both land on the bands.
+        events.append(name)
+        arena.fill_(float("nan"))
+        return result
+
+    def exchange_async(send_off, recv_off, peer_bytes, peer_stride, stream=None):
+        assert not arena.isnan().any()
+        events.append(f"signal, {peer_bytes} bytes")
+        return lambda stream=None: events.append("wait for every rank")
+
+    mesh = SimpleNamespace(exchange_arena_base=4096, exchange_async=exchange_async)
+    monkeypatch.setattr(sp_prefill, "_tp_direct_mesh", lambda: mesh)
+    monkeypatch.setattr(sp_prefill, "_tp_pynccl_comm", lambda: None)
+    monkeypatch.setattr(sp_prefill, "_tp_roce_comm", lambda: None)
+    monkeypatch.setattr(
+        engram_ops,
+        "tensor_model_parallel_all_reduce",
+        lambda x: collective("all-reduce", x),
+    )
+    monkeypatch.setattr(
+        sp_prefill,
+        "tensor_model_parallel_all_to_all_rows",
+        lambda x, rows: collective(
+            "row exchange", x.new_zeros((world, rows, *x.shape[1:]))
+        ),
+    )
+
+    gated, padded = [], []
+
+    def post_gate_blocked(previous, *args):
+        gated.append(previous.clone())
+
+    def mhc_post(previous, *args):
+        padded.append(previous.clone())
+
+    monkeypatch.setattr(tl_engram, "engram_post_gate_blocked", post_gate_blocked)
+    monkeypatch.setattr(tl_mhc, "_mhc_post", mhc_post)
+
+    class _WKV(engram_ops._PaddedColumnParallelLinear):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.output_size_per_partition = block_cols
+
+        def local_product(self, input_, out=None):
+            return out.zero_()
+
+    engram = SimpleNamespace(
+        embed_tokens=SimpleNamespace(table_memory="device", columns=None),
+        staged_rows=torch.zeros((tokens, 6), dtype=torch.bfloat16),
+        wkv=_WKV(),
+        l2_prefetch_after_projection=None,
+        norm_weights=None,
+        eps=1e-6,
+        hc_mult=streams,
+    )
+    engram_ops.Engram.forward(
+        engram,
+        torch.zeros((local, streams, bands * band_width), dtype=torch.bfloat16),
+        torch.zeros((tokens, 24), dtype=torch.int64),
+        sp_rows=layout,
+        previous_output=RankOrderParts(
+            arena, finish_tail=lambda: events.append("last band")
+        ),
+        post_mix=torch.zeros((local, streams)),
+        res_mix=torch.zeros((local, streams, streams)),
+    )
+
+    assert events == [
+        "last band",
+        "signal, 0 bytes",
+        "wait for every rank",
+        "all-reduce",
+        "row exchange",
+    ]
+    assert len(gated) == 1 and gated[0].shape[0] == real
+    assert len(padded) == (real < local)
+    taken = torch.cat((*gated, *padded))
+    assert torch.equal(taken.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("world", [3, 4, 5])
@@ -2723,3 +2916,15 @@ def test_exchange_many_ring4_phased_returns_none_when_pynccl_disabled(monkeypatc
     send = torch.zeros((4, 16, 4), dtype=torch.bfloat16)
     recv = torch.zeros_like(send)
     assert sp.exchange_many_ring4_phased(None, (send, recv)) is None
+
+
+def test_unbanded_moe_slices_use_the_active_profile(monkeypatch):
+    from spark_ds41 import cluster_features
+
+    config = {}
+    monkeypatch.setattr(cluster_features, "get_additional_config", lambda _: config)
+    assert sp_prefill.moe_slices(16384) == 4
+    config["sp_prefill"] = {"moe_slice_tokens": 16384}
+    assert sp_prefill.moe_slices(4096) == 1
+    assert sp_prefill.moe_slices(16384) == 1
+    assert sp_prefill.moe_slices(32768) == 2

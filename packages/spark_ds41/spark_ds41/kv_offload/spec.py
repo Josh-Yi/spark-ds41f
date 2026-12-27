@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
 )
 
 if TYPE_CHECKING:
+    from spark_ds41.kv_offload.saved_slots import SavedSlots
     from vllm.v1.kv_offload.config import OffloadingConfig
 
 # Zero-knob production defaults tuned for Samsung Gen5 NVMe on DGX Spark:
@@ -36,9 +37,17 @@ DEFAULT_BOUNCE_SLOTS = 32
 DEFAULT_BOUNCE_SLOT_BYTES = 1024 * 1024  # 1 MiB (fits 4 x 224 KiB slabs)
 DEFAULT_READ_QD = 64
 DEFAULT_WRITE_QD = 4  # Low write QD protects TP1/TP2 expert_slots read tail latency.
-DEFAULT_EVICTION_POLICY = "leaf_first"
-DEFAULT_DEFER_STORES_DURING_EXPERT_IO = True
-DEFAULT_SELECTIVE_RECALL = True
+# Former settings, and the only value each has now.
+_SETTLED = {
+    "offload_prompt_only": False,
+    "nvme_verify_crc": True,
+    "nvme_eviction_policy": "leaf_first",
+    "nvme_defer_stores_during_expert_io": True,
+}
+# Off: a request that ends before its cold blocks have streamed in leaves them in
+# the GPU prefix cache without their main KV, a failed read is not known to the
+# other ranks, and each rank leaves the eager path when its own SSD finishes.
+DEFAULT_SELECTIVE_RECALL = False
 DEFAULT_SELECTIVE_RECALL_MAX_EXT_TOKENS = 512
 DEFAULT_SELECTIVE_RECALL_MIN_BLOCKS = 64
 DEFAULT_SELECTIVE_RECALL_TAIL_BLOCKS = 2
@@ -75,7 +84,8 @@ class NVMeLoadStoreSpec(BlockIDsLoadStoreSpec):
       - ``block_ids`` (inherited int32 ndarray): ring slab slot index ``[0, num_slots)``
       - ``generations`` (uint64 ndarray): monotonic slab generation counter
       - ``key_hashes`` (uint64 ndarray): low 64 bits of each ``OffloadKey``
-      - ``boot_epoch`` (uint64): per-boot cluster UUID hash; mismatches fail closed.
+      - ``boot_epoch`` (uint64): the stamp the scheduler and every worker share (see
+        ``SparkNVMeOffloadingSpec``); mismatches fail closed.
     """
 
     def __init__(
@@ -148,7 +158,7 @@ class NVMeLoadStoreSpec(BlockIDsLoadStoreSpec):
 class SparkNVMeOffloadingSpec(OffloadingSpec):
     """OffloadingSpec for local-NVMe io_uring KV cache eviction/restoration.
 
-    Every TP/PP rank writes to and reads from its own local Gen5 NVMe ring file
+    Every TP rank writes to and reads from its own local Gen5 NVMe ring file
     so zero cross-node network traffic is introduced. The scheduler assigns a
     deterministic ``slot_id`` and ``generation`` for each ``OffloadKey`` and
     verifies completion across every worker rank before marking keys readable.
@@ -160,9 +170,13 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
         super().__init__(config)
         # Override base default (True): offload both prefill and completed decode
         # blocks so mid-decode preemptions recover from NVMe without re-prefill.
-        self.offload_prompt_only = bool(
-            self.extra_config.get("offload_prompt_only", False)
-        )
+        self.offload_prompt_only = False
+        for name, only in _SETTLED.items():
+            if self.extra_config.get(name, only) != only:
+                raise ValueError(
+                    f"{name} is {self.extra_config[name]!r}, and this runtime only "
+                    f"has {only!r}"
+                )
         # Every rank owns its local NVMe SSD; never suppress non-zero writers.
         self.replicated_layout = False
 
@@ -215,21 +229,6 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
         )
         self.write_qd: int = int(
             self.extra_config.get("nvme_write_qd", DEFAULT_WRITE_QD)
-        )
-        self.verify_crc: bool = bool(self.extra_config.get("nvme_verify_crc", True))
-        self.eviction_policy: str = str(
-            self.extra_config.get("nvme_eviction_policy", DEFAULT_EVICTION_POLICY)
-        )
-        if self.eviction_policy not in ("leaf_first", "lru"):
-            raise ValueError(
-                "nvme_eviction_policy must be 'leaf_first' or 'lru', "
-                f"got {self.eviction_policy!r}"
-            )
-        self.defer_stores_during_expert_io: bool = bool(
-            self.extra_config.get(
-                "nvme_defer_stores_during_expert_io",
-                DEFAULT_DEFER_STORES_DURING_EXPERT_IO,
-            )
         )
         raw_selective = self.extra_config.get("nvme_selective_recall")
         self.selective_recall_max_ext_tokens: int = max(
@@ -288,16 +287,21 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
             )
         )
 
-        # Deterministic boot epoch derived from engine_id so scheduler and every
-        # worker share the exact same 64-bit integrity epoch without extra RPCs.
-        epoch_seed = self.extra_config.get("boot_epoch")
-        if epoch_seed is not None:
-            self.boot_epoch: int = int(epoch_seed) & 0xFFFFFFFFFFFFFFFF
-        else:
-            self.boot_epoch = (
-                uuid.uuid5(uuid.NAMESPACE_OID, f"spark-nvme-kv:{config.engine_id}").int
-                & 0xFFFFFFFFFFFFFFFF
-            )
+        # The stamp in every block's label. The recipe's digest of the profile gives every
+        # rank and every boot of that profile the same one, so blocks outlive a restart.
+        # Without it (vLLM started by hand), the stamp is engine_id's: vLLM shares it
+        # between the ranks and draws a new one each boot, so nothing old is readable.
+        self.profile_digest: str | None = self.extra_config.get("nvme_profile_digest")
+        self.identity_paths: list[str] = list(
+            self.extra_config.get("nvme_identity_paths", ())
+        )
+        self.boot_epoch: int = (
+            uuid.uuid5(
+                uuid.NAMESPACE_OID,
+                f"spark-nvme-kv:{self.profile_digest or config.engine_id}",
+            ).int
+            & 0xFFFFFFFFFFFFFFFF
+        )
 
         self._manager: OffloadingManager | None = None
         self._worker: OffloadingWorker | None = None
@@ -309,6 +313,23 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
     def get_index_ring_file_path(self, rank: int | None = None) -> str:
         r = self.config.parallel.rank if rank is None else int(rank)
         return os.path.join(self.ring_dir, f"kv_index_r{r}.bin")
+
+    def get_saved_slots(self) -> SavedSlots | None:
+        """The scheduler's file of what the ring holds, when blocks outlive a restart."""
+        if not self.profile_digest:
+            return None
+        from spark_ds41.kv_offload.saved_slots import (
+            FILE_NAME,
+            SavedSlots,
+            identity_digest,
+        )
+
+        return SavedSlots(
+            os.path.join(self.ring_dir, FILE_NAME),
+            num_slots=self.num_slots,
+            slab_bytes=self.slab_bytes,
+            identity=identity_digest(self.profile_digest, self.identity_paths),
+        )
 
     def get_manager(self) -> OffloadingManager:
         if self._manager is None:
@@ -322,12 +343,12 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
                 min_offload_tokens=self.min_offload_tokens,
                 ring_dir=self.ring_dir,
                 capacity_bytes=self.capacity_bytes,
-                eviction_policy=self.eviction_policy,
                 tokens_per_block=g0_tokens,
                 selective_recall=self.selective_recall,
                 selective_recall_max_ext_tokens=self.selective_recall_max_ext_tokens,
                 selective_recall_min_blocks=self.selective_recall_min_blocks,
                 selective_recall_tail_blocks=self.selective_recall_tail_blocks,
+                saved=self.get_saved_slots(),
             )
         return self._manager
 
@@ -347,8 +368,6 @@ class SparkNVMeOffloadingSpec(OffloadingSpec):
                 bounce_slot_bytes=self.bounce_slot_bytes,
                 read_qd=self.read_qd,
                 write_qd=self.write_qd,
-                verify_crc=self.verify_crc,
-                defer_stores_during_expert_io=self.defer_stores_during_expert_io,
             )
         return self._worker
 

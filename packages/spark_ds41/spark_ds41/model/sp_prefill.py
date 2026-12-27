@@ -27,7 +27,7 @@ when transport dispatch is tuned independently below that capacity. It is
 a performance policy, not a claim that every smaller message uses RoCE.
 ``DeepseekV4Model.forward`` decides per forward from the token count T,
 which every rank shares, so no agreement between ranks is needed. SP is off
-only where it cannot apply: tensor parallel size 1, pipeline parallelism,
+only where it cannot apply: tensor parallel size 1,
 static sequence parallelism and request boundary checkpoints. With CED
 compaction, only the encoder layers before ``ced_decoder_start`` run on
 every row: SP covers those and the boundary's row-wise normalization. The
@@ -100,9 +100,17 @@ projected into the buffers; the pad rows of the last rank's block are zeroed.
 The MoE combine (shared expert folded in) is that projection: it writes each
 rank's block straight into its slot, the other ranks' first, and the exchange of
 each slice runs under the combine of this rank's block and of the next slice.
+
+A column-banded MoE exchange (``project_exchange_banded``) goes further and leaves
+the parts in DirectMesh's exchange arena. That memory is only lent: the next
+reduce-scatter, all-reduce or exchange on the mesh is staged there too, and a
+peer's lands by RDMA without asking. The layer after it must therefore read the
+parts before any rank starts such a collective. mHC does (its first collective is
+an all-gather, which has its own arena and needs every rank's rows). A consumer
+that starts with one of the others calls ``release_bands`` first.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -785,6 +793,23 @@ class SPRows:
             main.wait_stream(side)
         return parts
 
+    def release_bands(self, parts) -> torch.Tensor:
+        """The sum of column-banded ``parts``, once every rank has taken its own.
+
+        For a consumer whose next collective uses the exchange arena the parts lie
+        in (see "Unreduced results"). The sum is queued before the zero-byte
+        exchange, whose flag from a peer says that peer's sum is done. No rank
+        passes the wait before every rank has read its parts, so neither this
+        rank's staging nor a peer's RDMA write can land on parts still to be read.
+        Every rank of the step must call it, as with any collective.
+        """
+        total = parts.sum()
+        mesh = _tp_direct_mesh()
+        if mesh is not None:
+            base = mesh.exchange_arena_base
+            mesh.exchange_async(base, base, 0, 0)()
+        return total
+
     def can_project_exchange_banded(
         self, bands: int, hidden: int, dtype: torch.dtype
     ) -> bool:
@@ -1203,9 +1228,34 @@ def engram_slices(num_tokens: int) -> int:
 MOE_SLICE_TOKENS = 4096
 
 
+def get_moe_slice_tokens(vllm_config: object = None) -> int:
+    """Token budget per slice of an unbanded SP MoE exchange."""
+    from spark_ds41.cluster_features import get_additional_config
+
+    config = get_additional_config(vllm_config).get("sp_prefill")
+    if isinstance(config, Mapping) and config.get("moe_slice_tokens") is not None:
+        tokens = config["moe_slice_tokens"]
+        if type(tokens) is not int or tokens < 1:
+            raise ValueError("sp_prefill.moe_slice_tokens must be a positive integer")
+        return tokens
+    return MOE_SLICE_TOKENS
+
+
+def uneven_full_heads(vllm_config: object = None) -> bool:
+    """Whether a shape whose last rank holds fewer heads prefills with all heads on
+    every rank. Set per shape: the full weights cost each node about 2 GiB."""
+    from spark_ds41.cluster_features import get_additional_config
+
+    config = get_additional_config(vllm_config).get("sp_prefill")
+    value = config.get("uneven_full_heads", False) if isinstance(config, Mapping) else False
+    if not isinstance(value, bool):
+        raise ValueError("sp_prefill.uneven_full_heads must be a boolean")
+    return value
+
+
 def moe_slices(num_tokens: int) -> int:
     """Slices of a sequence-parallel MoE output exchange of ``num_tokens`` tokens."""
-    return max(1, num_tokens // MOE_SLICE_TOKENS)
+    return max(1, num_tokens // get_moe_slice_tokens())
 
 
 # Results of sequence-parallel steps stay unreduced where the TP group's

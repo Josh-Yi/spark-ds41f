@@ -8,17 +8,12 @@ from typing import Any, cast
 
 import torch
 
-from spark_ds41.cluster_features import get_dead_rows_tau
 from spark_ds41.sampling import tilelang_inputs, tilelang_sampling, tilelang_token_counts
 from vllm import envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
-
-
-def dead_rows_enabled(vllm_config: Any = None) -> bool:
-    return get_dead_rows_tau(vllm_config) > 0.0
 
 
 def declare_block_table_kernels(*, cp_size: int, cp_interleave: int) -> None:

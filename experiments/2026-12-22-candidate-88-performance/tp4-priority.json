@@ -1,0 +1,6 @@
+{
+  "notes": "Force priority scheduling for the running encoder eviction test on candidate-88-performance.",
+  "extends": {
+    "config": "experiments/2026-12-22-candidate-88-performance/priority/tp4.json"
+  }
+}

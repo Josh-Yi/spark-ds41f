@@ -145,7 +145,8 @@ class Ssh:
 
     def call(self, host: str, script: str, *, timeout: float | None = None, retry: bool = True) -> Result:
         """Run ``script`` on ``host``. An ssh failure (exit 255), a timeout or output cut short is
-        retried when ``retry`` (reads and idempotent steps), else raised: never an empty result."""
+        retried when ``retry`` (reads and quick idempotent steps; not a cluster operation, which
+        may still be running on the node), else raised: never an empty result."""
         attempts = self.attempts if retry else 1
         problem = "no attempt"
         for attempt in range(1, attempts + 1):
@@ -855,7 +856,7 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
         raise Refused(f"{head} detached at {commit[:12]}, which this checkout cannot read after a fetch")
     origin = commit
     lint_or_refuse(local.reader(commit), specs, f"{commit[:12]}")
-    synced = ssh.call(head, in_checkout(testbed, sync_command()), timeout=1800)
+    synced = ssh.call(head, in_checkout(testbed, sync_command()), timeout=1800, retry=False)
     say("    " + (synced.stdout + synced.stderr).strip().replace("\n", "\n    "))
     if synced.returncode:
         raise Refused(f"{testbed.name}: cluster sync failed (exit {synced.returncode}); nothing queued")
@@ -1275,12 +1276,13 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
             if detached.returncode or not commit:
                 raise Refused(f"{testbed.head}: fetch and detach failed: {(detached.stdout + detached.stderr).strip()[-400:]}")
             say(f"{testbed.head}: detached at {commit[:12]}")
-            synced = ssh.call(testbed.head, in_checkout(testbed, sync_command()), timeout=1800)
+            synced = ssh.call(testbed.head, in_checkout(testbed, sync_command()), timeout=1800, retry=False)
             say("  " + (synced.stdout + synced.stderr).strip().replace("\n", "\n  "))
             if synced.returncode:
                 raise Refused(f"{testbed.name}: cluster sync failed (exit {synced.returncode})")
             distribute = f"bin/spark --cluster-config {shlex.quote(profile)} build distribute --apply"
-            done = ssh.call(testbed.head, in_checkout(testbed, distribute), timeout=args.stream_timeout)
+            done = ssh.call(testbed.head, in_checkout(testbed, distribute), timeout=args.stream_timeout,
+                            retry=False)
             say("  " + (done.stdout + done.stderr).strip().replace("\n", "\n  "))
             if done.returncode:
                 raise Refused(f"{testbed.name}: build distribute failed (exit {done.returncode})")
@@ -1300,7 +1302,7 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
 def determinism_script(run: str) -> str:
     directory = f"{RESULTS}/determinism/{run}"
     return (f"cd {shlex.quote(directory)} 2>/dev/null || exit 4\n"
-            'for f in determinism-*.jsonl greedy-*.jsonl; do [ -f "$f" ] || continue; '
+            'for f in determinism-*.jsonl greedy-*.jsonl invariance-*.jsonl; do [ -f "$f" ] || continue; '
             'echo "@@file $f"; cat -- "$f"; echo; echo "@@eof"; done')
 
 
@@ -1353,6 +1355,23 @@ def gate_report(files: dict[str, str], expect: tuple[str, str] | None = None,
             lines.append(f"{name}: no summary (the run did not finish)")
             failures.append(f"{name}: no summary")
             continue
+        if name.startswith("invariance-") or summary.get("summary") == "temperature-0 batch invariance":
+            identical = summary.get("identical") is True
+            solo_m = int(summary.get("solo_mismatches", 0))
+            batch_m = int(summary.get("batch_mismatches", 0))
+            trunc = int(summary.get("truncated_count", 0))
+            compared = int(summary.get("total_batch_compared", 0))
+            lines.append(
+                f"{name}: multi-mode burst invariance ({compared} batched answers); "
+                f"identical: {'yes' if identical else 'NO'} "
+                f"(solo mismatches {solo_m}, batch mismatches {batch_m}, truncated {trunc})"
+            )
+            if not identical or solo_m or batch_m or trunc:
+                failures.append(
+                    f"{name}: burst invariance failed (identical={identical}, "
+                    f"solo_mismatches={solo_m}, batch_mismatches={batch_m}, truncated={trunc})"
+                )
+            continue
         logprobs = bool(summary.get("logprobs"))
         (reference, long), (text_reference, text_long) = gate_hashes(summary)
         identical = summary.get("identical") is True
@@ -1392,6 +1411,11 @@ def gate_report(files: dict[str, str], expect: tuple[str, str] | None = None,
                             f"expected {expect_text[0]}/{expect_text[1]}")
     if expect and not logprob_runs:
         failures.append("--expect names log-probability hashes, but no log-probability run was found")
+    if files:
+        if not logprob_runs:
+            failures.append("missing log-probability determinism run (determinism-*.jsonl)")
+        if not text_runs:
+            failures.append("missing --no-logprobs text determinism run (greedy-*.jsonl)")
     if not files:
         failures.append("no determinism-*.jsonl or greedy-*.jsonl outputs")
     return lines, failures
@@ -1782,12 +1806,18 @@ def resolve_entries(ssh: Ssh, testbed: Testbed, reference: str) -> list[Entry]:
 def command_verdicts(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
     ssh = ssh or Ssh()
     testbed = testbeds_of([args.testbed])[0]
+    from .qualification import verdict_problems
+
     entries = resolve_entries(ssh, testbed, args.reference)
+    failed = False
     for entry in entries:
         run = entry.spec.get("run", "?")
+        if entry.state != "done":
+            failed = True
         segments = read_segments(ssh, testbed, entry.name)
         say(f"== {entry.name} ({entry.state}), run {run}")
         if not segments:
+            failed = True
             say(f"  no window-log segment under {LAB}/*.log (was it run by the queue?)")
             continue
         lines = [line for segment in segments for line in segment.lines]
@@ -1796,9 +1826,22 @@ def command_verdicts(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
         for number, ending in tracebacks(lines):
             say(f"  traceback at segment line {number}: {ending[:200]}")
         blocks = verdict_blocks(lines)
+        expected = set()
+        for job in entry.spec.get("jobs", []):
+            suites = job.get("suite") or []
+            expected.update([suites] if isinstance(suites, str) else suites)
+        missing = expected.difference(suite for suite, _ in blocks)
+        if missing:
+            failed = True
+            say(f"  missing verdicts for {', '.join(sorted(missing))}")
         if not blocks:
+            failed = True
             say("  no verdict block (a job without a suite table, or one that has not reached its table)")
+        if any(line.startswith(("Qualification failed.", "Report only.")) for line in lines):
+            failed = True
         for suite, block in blocks:
+            if verdict_problems(block):
+                failed = True
             say("")
             say(f"[{suite or 'table'}]")
             for line in block:
@@ -1812,7 +1855,7 @@ def command_verdicts(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
         for line in ready_comparison(arms):
             say(line)
         say("")
-    return 0
+    return int(failed)
 
 
 # ---------------------------------------------------------------- receipts
@@ -2158,18 +2201,31 @@ def command_overlay(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
 # ---------------------------------------------------------------- close
 
 def refresh_hold_heartbeat_script(holder: str) -> str:
+    """Under the lock scripts/lab.py takes for the hold, and by a rename, so no reader sees half
+    a file. A lock that stays taken is a window being closed: its hold is left alone."""
     return (
         "python3 - "
         + shlex.quote(holder)
         + " <<'PY'\n"
-        "import datetime, json, pathlib, sys\n"
+        "import datetime, fcntl, json, os, pathlib, sys, time\n"
         "holder = sys.argv[1]\n"
         "path = pathlib.Path.home() / 'spark-hold.json'\n"
+        "lock = open(path.with_suffix('.lock'), 'a+')\n"
+        "for attempt in range(50):\n"
+        "    try:\n"
+        "        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        break\n"
+        "    except BlockingIOError:\n"
+        "        time.sleep(0.1)\n"
+        "else:\n"
+        "    sys.exit('the hold is locked: its window is closing')\n"
         "if path.is_file():\n"
         "    data = json.loads(path.read_text(encoding='utf-8'))\n"
         "    if data.get('holder') == holder:\n"
         "        data['heartbeat'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
-        "        path.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')\n"
+        "        temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')\n"
+        "        temporary.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')\n"
+        "        os.replace(temporary, path)\n"
         "PY"
     )
 
@@ -2372,6 +2428,16 @@ def command_reboot(
         + ", ".join(bench_mod.describe_reboot_thermal_fan(h, thermals[h]) for h in hosts)
         + f" after {clock() - began:.1f} s"
     )
+    # Cooling takes minutes. Look again right before the reboot, which nothing can undo.
+    state = read_state(ssh, testbed)
+    holder = str(state.hold.get("holder", "")) if state.hold else None
+    if state.busy or holder != active_holder or (state.hold or {}).get("closing"):
+        raise Refused(f"{testbed.name}: the queue or the hold changed while the nodes cooled (holder {holder!r}); "
+                      "not rebooting")
+    for host in hosts:
+        containers = read_host(host)[1]
+        if containers:
+            raise Refused(f"{host}: {', '.join(containers)} started while the nodes cooled; not rebooting")
     refresh_hold()
 
     for host in order:
@@ -2531,7 +2597,7 @@ def add_parser(commands) -> None:
                       help="text hashes (reference_text_sha256/long_text_sha256)")
     gate.set_defaults(func=guarded(command_gate))
 
-    verdicts = sub.add_parser("verdicts", help="each table's verdict block and arm headlines, from the window log")
+    verdicts = sub.add_parser("verdicts", help="show each verdict block and fail on incomplete or worse results")
     verdicts.add_argument("testbed", choices=sorted(TESTBEDS))
     verdicts.add_argument("reference", metavar="run|queue-entry")
     verdicts.set_defaults(func=guarded(command_verdicts))

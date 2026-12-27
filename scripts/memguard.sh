@@ -59,6 +59,61 @@ read_pid_starttime() {
   pid_starttime=${fields[19]}
 }
 
+# What Docker says of the container; its arguments, if any, run the query.
+inspect_container() {
+  local out
+  out=$("$@" docker inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null) || return 1
+  read -r running inspected_pid exit_code oom finished image_id <<<"$out"
+}
+
+# spark_ds41f/orphan_watch.py waits for this exact line before it stops the other ranks.
+report_unexpected_exit() {
+  local message
+  message="unexpected exit of $CONTAINER_NAME during steady serving (container exit=${exit_code:-unknown})"
+  message+=" oom=${oom:-unknown} finished=${finished:-unknown} image_id=${image_id:-unknown}"
+  printf '%s\n' "$message" >&2
+  logger -p daemon.err -t spark-memguard "$message" || true
+}
+
+# True while the container's main process, as last inspected, is alive.
+main_process_alive() {
+  [[ -n "$container_pid" ]] && read_pid_starttime "$container_pid" && [[ "$pid_starttime" == "$container_starttime" ]]
+}
+
+# A command that needs Docker or sudo gets five seconds, where `timeout` exists.
+limited() {
+  if command -v timeout >/dev/null; then
+    timeout --kill-after=1 5 "$@"
+  else
+    "$@"
+  fi
+}
+
+# End the container, or return 1. Docker can hang or refuse while the machine runs out of
+# memory, so a try that fails is followed by a SIGKILL to the container's main process.
+kill_container() {
+  local try answer
+  for try in 1 2 3; do
+    if answer=$(limited docker kill --signal KILL "$CONTAINER_NAME" 2>&1); then
+      return 0
+    fi
+    case "$answer" in
+      *"No such container"* | *"is not running"*) return 0 ;;
+    esac
+    if main_process_alive; then
+      limited sudo -n kill -KILL "$container_pid" >/dev/null 2>&1 || true
+      sleep 0.2
+      main_process_alive || return 0
+    fi
+  done
+  return 1
+}
+
+# Every message is allowed to fail: a guard that cannot log still has to guard.
+log() {
+  logger -t spark-memguard "$@" || true
+}
+
 # Read MemAvailable (KiB) directly from /proc/meminfo with pure bash builtins (no forks).
 read_mem_available_kib() {
   local key value rest
@@ -85,7 +140,7 @@ save_evidence() {
     if ! mkdir -p "$dir" 2>/dev/null; then
       dir="${XDG_RUNTIME_DIR:-/tmp}/spark-memguard/$stamp"
       if ! mkdir -p "$dir" 2>/dev/null; then
-        logger -t spark-memguard "cannot create evidence directory for the kill of $CONTAINER_NAME" || true
+        log "cannot create evidence directory for the kill of $CONTAINER_NAME"
         return 0
       fi
     fi
@@ -94,34 +149,55 @@ save_evidence() {
   ps -eo pid,rss,vsz,comm --sort=-rss 2>/dev/null | head -n 25 >"$dir/ps-rss.txt" || true
   timeout 30 docker inspect --format '{{json .State}}' "$CONTAINER_NAME" >"$dir/inspect.json" 2>/dev/null || true
   timeout 60 docker logs --timestamps --tail 2000 "$CONTAINER_NAME" >"$dir/container.log" 2>&1 || true
-  logger -t spark-memguard "evidence for the kill of $CONTAINER_NAME: $dir" || true
+  log "evidence for the kill of $CONTAINER_NAME: $dir"
+}
+
+# Kill first, then say why. The guard leaves only when the container is gone: otherwise it
+# comes back here at the next sample. The reason follows, and the breach's meminfo, if any.
+end_container() {
+  local reason=$1 try
+  if ! kill_container; then
+    log "could not kill $CONTAINER_NAME, trying again: $reason"
+    return 0
+  fi
+  log "$reason"
+  # A steady engine this guard ended was lost like any other: the other ranks still run.
+  if [[ "$MEMGUARD_PHASE" == "steady" ]]; then
+    for ((try = 0; try < 20; try++)); do
+      if inspect_container limited && [[ "$running" == "false" ]]; then
+        report_unexpected_exit
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+  if (($# > 1)); then
+    save_evidence "$2"
+  fi
+  exit 1
 }
 
 while true; do
   inspectable=true
   running=
-  if [[ -n "$container_pid" ]] && read_pid_starttime "$container_pid" && [[ "$pid_starttime" == "$container_starttime" ]]; then
+  if main_process_alive; then
     running=true
   else
     container_pid=
     container_starttime=
-    if ! inspect_out=$(docker inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null); then
+    inspected_pid=
+    if ! inspect_container; then
       inspectable=false
       running=
-    else
-      inspected_pid=
-      read -r running inspected_pid exit_code oom finished image_id <<<"$inspect_out"
-      if [[ "$running" == "true" && "$inspected_pid" =~ ^[1-9][0-9]*$ ]] && read_pid_starttime "$inspected_pid"; then
-        container_pid=$inspected_pid
-        container_starttime=$pid_starttime
-      fi
+    elif [[ "$running" == "true" && "$inspected_pid" =~ ^[1-9][0-9]*$ ]] && read_pid_starttime "$inspected_pid"; then
+      container_pid=$inspected_pid
+      container_starttime=$pid_starttime
     fi
   fi
   if [[ "$inspectable" == "false" && "$observed_running" == "true" ]]; then
-    logger -t spark-memguard \
-      "cannot inspect $CONTAINER_NAME after startup during $MEMGUARD_PHASE; failing closed"
-    docker kill --signal KILL "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    exit 1
+    end_container "cannot inspect $CONTAINER_NAME after startup during $MEMGUARD_PHASE; failing closed"
+    sleep "$INTERVAL"
+    continue
   fi
   if [[ "$running" == "true" ]]; then
     observed_running=true
@@ -130,15 +206,12 @@ while true; do
     # steady guard observing a stopped rank means the service was lost,
     # even when the API server's shutdown path reported success.
     if [[ "$MEMGUARD_PHASE" == "steady" ]]; then
-      message="unexpected exit of $CONTAINER_NAME during steady serving (container exit=${exit_code:-unknown})"
-      message+=" oom=${oom:-unknown} finished=${finished:-unknown} image_id=${image_id:-unknown}"
-      printf '%s\n' "$message" >&2
-      logger -p daemon.err -t spark-memguard "$message" || true
+      report_unexpected_exit
       exit 1
     fi
     exit 0
   elif ((SECONDS >= deadline)); then
-    logger -t spark-memguard \
+    log \
       "$CONTAINER_NAME did not start within ${WAIT_FOR_CONTAINER_SECONDS}s; leaving no unbounded watcher"
     exit 1
   fi
@@ -154,11 +227,13 @@ while true; do
     fi
   done
   if [[ -z "$available_kib" || ! "$available_kib" =~ ^[0-9]+$ ]]; then
-    logger -t spark-memguard \
-      "cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
+    unreadable="cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
     if [[ "$running" == "true" ]]; then
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
+      end_container "$unreadable"
+      sleep "$INTERVAL"
+      continue
     fi
+    log "$unreadable"
     exit 1
   fi
   # The guard is a fixed line: the first sample below it ends the container.
@@ -181,19 +256,17 @@ while true; do
     fi
     if [[ "$running" == "true" ]]; then
       { meminfo=$(<"$MEMGUARD_MEMINFO_FILE"); } 2>/dev/null || meminfo=
-      logger -t spark-memguard "killing $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
-      save_evidence "$meminfo"
-    else
-      logger -t spark-memguard "refusing to wait for $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
+      end_container "killing $CONTAINER_NAME during $MEMGUARD_PHASE: $breach" "$meminfo"
+      sleep "$INTERVAL"
+      continue
     fi
+    log "refusing to wait for $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
     exit 1
   fi
   if ((warn_kib > 0 && available_kib < warn_kib)); then
     if [[ "$warned" == "false" ]]; then
-      logger -t spark-memguard \
-        "low headroom on $CONTAINER_NAME during $MEMGUARD_PHASE: MemAvailable ${available_kib} KiB below the ${warn_kib} KiB warn line (kill line ${threshold_kib} KiB)" ||
-        true
+      log \
+        "low headroom on $CONTAINER_NAME during $MEMGUARD_PHASE: MemAvailable ${available_kib} KiB below the ${warn_kib} KiB warn line (kill line ${threshold_kib} KiB)"
       warned=true
     fi
   else

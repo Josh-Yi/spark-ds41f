@@ -90,33 +90,12 @@ def test_swa_geometry_defaults_and_capacity_warning(main, swa, expected, warning
         warn.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "configured,expected",
-    [
-        (None, "auto"),
-        ("tilelang", "tilelang"),
-        ("FLASHINFER-CUTLASS", "flashinfer_cutlass"),
-    ],
-)
-def test_moe_backend_deployment_default(monkeypatch, configured, expected):
-    monkeypatch.delenv("VLLM_DEFAULT_MOE_BACKEND", raising=False)
-    if configured is not None:
-        monkeypatch.setenv("VLLM_DEFAULT_MOE_BACKEND", configured)
-    assert KernelConfig().moe_backend == expected
-
-
-@pytest.mark.parametrize(
-    "backend", ["auto", "tilelang", "flashinfer_cutlass"]
-)
-def test_explicit_moe_backend_overrides_deployment_default(monkeypatch, backend):
-    monkeypatch.setenv("VLLM_DEFAULT_MOE_BACKEND", "flashinfer_cutlass")
-    assert KernelConfig(moe_backend=backend).moe_backend == backend
-
-
-def test_invalid_moe_backend_deployment_default_fails_validation(monkeypatch):
-    monkeypatch.setenv("VLLM_DEFAULT_MOE_BACKEND", "not_a_backend")
+def test_moe_backend_comes_from_the_command_line():
+    assert KernelConfig().moe_backend == "auto"
+    assert KernelConfig(moe_backend="tilelang").moe_backend == "tilelang"
+    assert KernelConfig(moe_backend="FLASHINFER-CUTLASS").moe_backend == "flashinfer_cutlass"
     with pytest.raises(ValidationError, match="moe_backend"):
-        KernelConfig()
+        KernelConfig(moe_backend="not_a_backend")
 
 
 @pytest.mark.parametrize(
@@ -139,16 +118,9 @@ def test_adaptive_verification_allows_all_cudagraph_modes(graph_mode):
     VllmConfig._validate_adaptive_verification(config)
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"), [(None, True), ("0", False), ("1", True)]
-)
-def test_engram_cpu_offload_environment_default(monkeypatch, value, expected):
-    monkeypatch.delenv("VLLM_PLE_CPU_OFFLOAD", raising=False)
-    if value is not None:
-        monkeypatch.setenv("VLLM_PLE_CPU_OFFLOAD", value)
-    assert EngramConfig().cpu_offload is expected
+def test_engram_cpu_offload_default():
+    assert EngramConfig().cpu_offload is True
     assert EngramConfig(cpu_offload=False).cpu_offload is False
-    assert EngramConfig(cpu_offload=True).cpu_offload is True
 
 
 def test_engram_table_memory_and_disk_resident_scales_validation(monkeypatch):
@@ -211,6 +183,7 @@ def test_vllm_config_copy_drafts_widens_batched_tokens_and_cudagraph_sizes():
         scheduler_config=scheduler,
         compilation_config=compilation,
         uniform_decode_query_len=5,
+        uniform_decode_rows=20,
         max_decode_rows=32,
     )
 
@@ -246,6 +219,7 @@ def test_vllm_config_copy_drafts_clamps_cudagraph_widening_to_one_shot_capacity(
             parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
             model_config=model,
             uniform_decode_query_len=6,
+            uniform_decode_rows=uniform,
             max_decode_rows=max_decode_rows,
         )
         cfg._one_shot_collective_max_rows = (
@@ -274,6 +248,14 @@ def test_vllm_config_copy_drafts_clamps_cudagraph_widening_to_one_shot_capacity(
     c_4mb = _run(tp_size=4, max_seqs=32, max_decode_rows=217)
     assert c_4mb.max_cudagraph_capture_size == 217
     assert c_4mb.cudagraph_capture_sizes[-5:] == [192, 200, 208, 216, 217]
+
+    # C64 (384 uniform rows, 409 copy-draft rows) at 4 MiB across TP4..TP8:
+    for tp_size, expected_cap in ((4, 408), (5, 405), (6, 408), (7, 406), (8, 408)):
+        c_c64 = _run(tp_size=tp_size, max_seqs=64, max_decode_rows=409)
+        assert c_c64.max_cudagraph_capture_size == expected_cap
+        assert c_c64.max_decode_cudagraph_capture_tokens == expected_cap
+        assert c_c64.cudagraph_capture_sizes[-1] == expected_cap
+        assert 384 in c_c64.cudagraph_capture_sizes
 
 
 @pytest.mark.parametrize(

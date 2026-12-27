@@ -40,6 +40,24 @@ _DEFERRED_WOB_SLOT: ContextVar[list | None] = ContextVar(
 )
 
 
+def gather_rank_rows(x: torch.Tensor, rows: tuple[int, ...]) -> torch.Tensor:
+    """Every TP rank's leading rows of ``x``, stacked in rank order.
+
+    Rank ``r`` holds ``rows[r]`` of them. The all-gather sends equal parts, so a rank
+    with fewer rows pads its part with zeros, which are dropped here."""
+    widest = max(rows)
+    if min(rows) == widest:
+        return tensor_model_parallel_all_gather(x.contiguous(), dim=0).contiguous()
+    part = x
+    if x.shape[0] < widest:
+        part = torch.zeros((widest, *x.shape[1:]), dtype=x.dtype, device=x.device)
+        part[: x.shape[0]].copy_(x)
+    gathered = tensor_model_parallel_all_gather(part.contiguous(), dim=0)
+    return torch.cat(
+        [gathered[r * widest : r * widest + n] for r, n in enumerate(rows)], dim=0
+    )
+
+
 @contextlib.contextmanager
 def defer_sp_full_wob_half():
     """Allow ``project_sp_full_heads`` to defer Half B of WO-B for AB_FFN overlap."""
@@ -57,6 +75,7 @@ from vllm.distributed import (
 from vllm.v1.worker.workspace import current_preallocated_workspace
 
 from spark_ds41.model import l2_prefetch
+from spark_ds41.model.placement import full_head_groups_supported
 from . import pdl, prepare
 from .gemm import (
     DECODE_TILE_ROWS,
@@ -77,15 +96,19 @@ from .gemm import (
     mxfp8_grouped_partials,
     pack_scale_words,
     pack_weight_tiles,
+    repeated_tiles,
     scale_words,
     splitk_reduce,
     splitk_reduce_cast,
+    two_step_tile_rows,
     unpack_weight_tiles,
 )
 from .roce_direct import (
     DIRECT_ROCE_MAX_ROWS,
     direct_spec_from_handle,
     tp_direct_handle,
+    two_step_row_counts,
+    two_step_spec,
 )
 from .linear import (
     _activation_specs,
@@ -183,9 +206,9 @@ class _Weight:
     def declare_kernels(self) -> None:
         """Declare the GEMMs; the caller hands them MXFP8 activations, so there is
         no per-token cast to prepare."""
-        _declare_block32(self, self.groups, cast=False)
         # Verification steps stay on decode tiles to 128 rows: one 96-row tile to 96
         # and one 128-row tile for 97..128 rows (WIDE_DECODE).
+        _declare_block32(self, self.groups, cast=False, decode_rows=128)
         self.tilelang_decode_rows = 128
         self.tilelang_decode_roce: dict[tuple, object] = {}
         handle = tp_direct_handle()
@@ -197,34 +220,59 @@ class _Weight:
             tile_kw = (
                 {"tile_contiguous": True} if (n, k) in TILE_CONTIGUOUS_FP8 else {}
             )
+            # A tile that also serves taller calls has a second kernel for them.
+            repeated = repeated_tiles(wide, 128)
             roce_calls = {
-                block_M: prepare.call(
+                (block_M, evict_first): prepare.call(
                     mxfp8_gemm_decode_roce,
                     n,
                     k,
                     spec,
                     **fp8_decode_config(n, k, block_M, 1),
                     padded_rows=True,
+                    evict_first=evict_first,
                     **tile_kw,
                 )
                 for block_M in heights
+                for evict_first in ((True, False) if block_M in repeated else (True,))
             }
 
+            roce_calls = {(spec, *tile): call for tile, call in roce_calls.items()}
+            block_spec = two_step_spec(handle, n)
+            if block_spec is not None:
+                for block_M, evict_first in {
+                    (tile, rows <= tile)
+                    for rows in two_step_row_counts(handle, n)
+                    for tile in (two_step_tile_rows(rows, wide),)
+                }:
+                    roce_calls[(block_spec, block_M, evict_first)] = prepare.call(
+                        mxfp8_gemm_decode_roce,
+                        n,
+                        k,
+                        block_spec,
+                        **fp8_decode_config(n, k, block_M, 1),
+                        padded_rows=True,
+                        evict_first=evict_first,
+                        **tile_kw,
+                    )
+
             def bind_roce() -> None:
-                for block_M, call in roce_calls.items():
-                    self.tilelang_decode_roce[(spec, block_M)] = prepare.launch(call)
+                for key, call in roce_calls.items():
+                    self.tilelang_decode_roce[key] = prepare.launch(call)
 
             prepare.declare(lambda: list(roce_calls.values()), bind=bind_roce)
 
     def _roce_decode_kernel(self, handle, rows: int):
         n, k = self.weight.shape
-        block_M = decode_tile_rows(rows, self.tilelang_wide)
         spec = direct_spec_from_handle(handle)
+        tile_rows = two_step_tile_rows if spec.part_tiles else decode_tile_rows
+        block_M = tile_rows(rows, self.tilelang_wide)
         cache = getattr(self, "tilelang_decode_roce", None)
         if cache is None:
             cache = {}
             self.tilelang_decode_roce = cache
-        key = (spec, block_M)
+        evict_first = rows <= block_M
+        key = (spec, block_M, evict_first)
         kernel = cache.get(key)
         if kernel is None:
             tile_kw = (
@@ -236,6 +284,7 @@ class _Weight:
                 spec,
                 **fp8_decode_config(n, k, block_M, 1),
                 padded_rows=True,
+                evict_first=evict_first,
                 **tile_kw,
             )
             cache[key] = kernel
@@ -531,16 +580,12 @@ class TileLangWOProjection:
     ) -> None:
         """Record every TP rank's trimmed WO group count for SP local projection."""
         self.sp_rank_groups = tuple(int(g) for g in rank_groups)
-        world = len(self.sp_rank_groups)
         full_groups = sum(self.sp_rank_groups)
-        full_cols = full_groups * self.rank_width
         group_width = int(self.a.weight.shape[1])
         self.sp_full_heads = bool(
             full_heads
-            and world >= 2
-            and len(set(self.sp_rank_groups)) == 1
-            and self.sp_rank_groups[0] > 0
-            and full_cols % (128 * world) == 0
+            and full_head_groups_supported(self.sp_rank_groups, uneven=True)
+            and all(g * self.rank_width % 128 == 0 for g in self.sp_rank_groups)
             and group_width % (128 * _WO_A_SHARDS) == 0
         )
         self.sp_full_groups = full_groups if self.sp_full_heads else 0
@@ -609,6 +654,9 @@ class TileLangWOProjection:
             tile_contiguous=tile_a,
         )
         wo_b_tile = {"tile_contiguous": True} if self.hidden % TILE_WEIGHT_N == 0 else {}
+        if len(set(self.sp_rank_groups)) > 1:
+            # The last rank holds fewer groups: round where its shard really starts.
+            wo_b_tile["shard_K"] = self.sp_rank_groups[0] * self.rank_width
         wo_b_call = prepare.call(
             mxfp8_gemm,
             self.hidden,
@@ -750,31 +798,26 @@ class TileLangWOProjection:
                 self.sp_shards = tuple(shards)
             else:
                 self.sp_shards = None
-                cols = self.sp_rank_groups[0] * rank_width
-                sf_words = scale_words(cols)
-                full_b_w = (
-                    gathered_w[:, :, :cols]
-                    .permute(1, 0, 2)
-                    .reshape(self.hidden, world * cols)
-                    .contiguous()
+                rank_cols = tuple(g * rank_width for g in self.sp_rank_groups)
+                full_b_w = torch.cat(
+                    [gathered_w[r, :, :cols] for r, cols in enumerate(rank_cols)], dim=1
                 )
                 self.sp_full_b_weight = (
                     pack_weight_tiles(full_b_w)
                     if self.hidden % TILE_WEIGHT_N == 0
                     else full_b_w
                 )
-                self.sp_full_b_sf = (
-                    gathered_sf[:, :, :sf_words]
-                    .permute(1, 0, 2)
-                    .reshape(self.hidden // 32, world * sf_words)
-                    .contiguous()
+                self.sp_full_b_sf = torch.cat(
+                    [
+                        gathered_sf[r, :, : scale_words(cols)]
+                        for r, cols in enumerate(rank_cols)
+                    ],
+                    dim=1,
                 )
                 a_w = self.a.weight
                 if getattr(self.a, "tilelang_weight_packed", False):
                     a_w = unpack_weight_tiles(self.a.tilelang_weight, *a_w.shape)
-                full_a_w = tensor_model_parallel_all_gather(
-                    a_w.contiguous(), dim=0
-                ).contiguous()
+                full_a_w = gather_rank_rows(a_w, rank_cols)
                 if self.rank_width % 128 == 0:
                     self.sp_full_a_weight = full_a_w
                 else:
@@ -785,9 +828,9 @@ class TileLangWOProjection:
                     self.sp_full_a_weight = (
                         pack_weight_tiles(full_a_w) if tile_a else full_a_w
                     )
-                self.sp_full_a_sf = tensor_model_parallel_all_gather(
-                    self.a.tilelang_weight_sf.contiguous(), dim=0
-                ).contiguous()
+                self.sp_full_a_sf = gather_rank_rows(
+                    self.a.tilelang_weight_sf, tuple(c // 32 for c in rank_cols)
+                )
                 self.sp_full_a_kernel = prepare.launch(full_calls[0])
                 self.sp_full_a_kernel_small = prepare.launch(full_calls[1])
                 self.sp_full_b_kernel = prepare.launch(full_calls[2])
@@ -894,9 +937,14 @@ class TileLangWOProjection:
             )
             defer_slot = _DEFERRED_WOB_SLOT.get()
             if defer_slot is not None and local >= 1536:
-                from spark_ds41.model.kernels import ab_ffn_split
+                from spark_ds41.model.kernels import ab_ffn_split, ab_ffn_sub_splits
 
-                qh = ab_ffn_split(local)
+                sub_a, sub_b = ab_ffn_sub_splits(local)
+                # When 3-split pipelined AB_FFN is active (len(sub_a) > 1), run WO-B
+                # as a single contiguous GEMM to avoid re-reading the 41.9 MB FP8
+                # sp_full_b_weight from DRAM a second time; sub-split mHC+route+AG
+                # hides AG(A) without splitting WO-B.
+                qh = 0 if (len(sub_a) > 1 or len(sub_b) > 1) else ab_ffn_split(local)
                 if 0 < qh < real:
                     self.sp_full_b_kernel(
                         xq[:qh],
@@ -1098,7 +1146,10 @@ class TileLangWOProjection:
         if (
             direct_roce is not None
             and rows <= DIRECT_ROCE_MAX_ROWS
-            and rows <= self.b.tilelang_decode_rows
+            and (
+                rows <= self.b.tilelang_decode_rows
+                or getattr(direct_roce, "part_tiles", 0)
+            )
         ):
             weight = getattr(self.b, "tilelang_weight", self.b.weight)
             kernel = self.b._roce_decode_kernel(direct_roce, rows)

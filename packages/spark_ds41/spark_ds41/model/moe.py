@@ -61,6 +61,31 @@ class _LocalSPShared(NamedTuple):
 
 
 _LOCAL_SP_SHARED: list[_LocalSPShared] = []
+_SHARED_EXPERTS_HI_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _shared_experts_high_priority_stream(
+    device: torch.device | str | int | None,
+) -> torch.cuda.Stream:
+    """Return one cached high-priority overlap stream per CUDA device.
+
+    Sharing a single ``priority=-1`` stream across all ``DeepseekV4MoE`` layers
+    preserves small-M shared-expert preemption over routed MoE wave-2 CTAs
+    without fragmenting ``CUDACachingAllocator`` across per-layer stream pools
+    on mixed prefill+decode steps (``M >= 103`` rows).
+    """
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    stream = _SHARED_EXPERTS_HI_STREAMS.get(dev)
+    if stream is None:
+        stream = torch.cuda.Stream(device=dev, priority=-1)
+        _SHARED_EXPERTS_HI_STREAMS[dev] = stream
+    return stream
 
 
 @contextlib.contextmanager
@@ -1204,7 +1229,7 @@ class DeepseekV4MoE(nn.Module):
 
         # Native DeepGEMM fusion requires each EP rank to own the complete
         # shared MLP. Sequence parallel replicates those weights while sharding
-        # tokens. TP=1 is also naturally replicated. With PP+TP the shared MLP
+        # tokens. TP=1 is also naturally replicated. With plain TP the shared MLP
         # remains tensor-sharded, so retain the serial path. The FlashInfer
         # megakernel has no shared-expert fusion, so it keeps the serial path.
         fuse_shared_experts = bool(
@@ -1306,15 +1331,19 @@ class DeepseekV4MoE(nn.Module):
             # Expose the router to TileLangExperts.process_weights_after_loading
             # without registering a duplicate nn.Module child.
             object.__setattr__(self.experts.routed_experts, "_router_ref", router)
-        # Upgrade shared_experts overlap stream to high priority so small-M
-        # shared GEMMs preempt routed MoE wave-2 CTAs without stalling combine.
+        # Upgrade shared_experts overlap stream to one cached high-priority
+        # stream per device so small-M shared GEMMs preempt routed MoE wave-2
+        # CTAs without fragmenting CUDACachingAllocator across per-layer pools.
         _se = getattr(self.experts, "_shared_experts", None)
         _se_stream = getattr(_se, "_stream", None)
         if _se_stream is not None and torch.cuda.is_available():
-            _se._stream = torch.cuda.Stream(device=_se_stream.device, priority=-1)
+            _se._stream = _shared_experts_high_priority_stream(_se_stream.device)
         self.n_local_physical_experts = self.experts.routed_experts.local_num_experts
         self.n_local_experts = self.n_local_physical_experts
-        from spark_ds41.model.placement import resolve_moe_shard_rank
+        from spark_ds41.model.placement import (
+            last_shard_is_empty,
+            resolve_moe_shard_rank,
+        )
 
         layer_match = re.search(r"layers\.(\d+)", prefix)
         self.layer_id = int(layer_match.group(1)) if layer_match is not None else -1
@@ -1376,6 +1405,19 @@ class DeepseekV4MoE(nn.Module):
         ):
             object.__setattr__(
                 self.experts.routed_experts, "_real_intermediate_size", real_per_rank
+            )
+        # Every rank learns this, not only the empty one: see TileLangExperts.
+        self._some_rank_has_no_experts = bool(
+            self.tp_size > 1
+            and not self.use_sequence_parallel
+            and last_shard_is_empty(orig_moe_inter, padded_per_rank, self.tp_size)
+        )
+        if (
+            self._some_rank_has_no_experts
+            and getattr(self.experts, "routed_experts", None) is not None
+        ):
+            object.__setattr__(
+                self.experts.routed_experts, "_some_rank_has_no_experts", True
             )
 
     def forward(
@@ -1819,6 +1861,13 @@ class DeepseekV4MoE(nn.Module):
             and fused_experts is not None
             and not getattr(getattr(fused_experts, "_slot_cache", None), "nowait_decode", False)
             and not getattr(fused_experts, "_is_zero_shard", False)
+            and not getattr(self, "_some_rank_has_no_experts", False)
+            and not getattr(fused_experts, "_some_rank_has_no_experts", False)
+            and not (
+                getattr(fused_experts, "_slot_cache", None) is not None
+                and getattr(fused_experts, "_plan", None) is not None
+                and fused_experts._plan._uses_column_strips(rows)
+            )
             and getattr(fused_experts, "folds_shared_output", False)
             and getattr(self.experts, "routed_output_transform", None) is None
         ):
@@ -1829,7 +1878,7 @@ class DeepseekV4MoE(nn.Module):
                 and rows <= roce_direct.DIRECT_ROCE_MAX_ROWS
             ):
                 direct_comm, direct_handle = roce_direct.prepare_direct_roce(
-                    rows * self.hidden_size * 2
+                    rows, self.hidden_size
                 )
         if direct_handle is not None:
             self.experts.moe_config.skip_final_all_reduce = True
@@ -1851,7 +1900,7 @@ class DeepseekV4MoE(nn.Module):
                     _hook(rows)
                 from spark_ds41.tilelang.roce_direct import DirectRocePending
 
-                return DirectRocePending(
+                return DirectRocePending.staged(
                     handle=direct_handle,
                     rows=rows,
                     hidden=self.hidden_size,

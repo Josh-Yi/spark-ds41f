@@ -42,6 +42,7 @@ import json
 import math
 import os
 import time
+import weakref
 from pathlib import Path
 
 import torch
@@ -77,6 +78,8 @@ _GPU_HUGEPAGE_BYTES = 1 << 21
 _HIGH_ORDER_SPONGE_TARGETS_64K = tuple(65536 << order for order in range(13, 5, -1))
 _HELD_SPONGE_STACK: list[list[torch.nn.Module]] = []
 _HELD_TAIL_MASK_STACK: list[list[torch.Tensor]] = []
+# Models whose ``_direct_buddy_sponge`` was kept after their weights loaded.
+_SPONGE_HOLDERS: weakref.WeakSet[torch.nn.Module] = weakref.WeakSet()
 _PREALLOCATED_CUDA_POOL_BYTES: int = 0
 _PREALLOCATED_CUDA_POOL_FRONT_CLEAN: bool = True
 _PREALLOCATED_CUDA_POOL_RANGE: tuple[int, int] = (0, 0)
@@ -590,6 +593,15 @@ def _is_expert_offload_active() -> bool:
         return GlobalExpertSlotPool.get_active_pool() is not None
     except Exception:  # noqa: BLE001
         return False
+
+
+def held_sponge_bytes() -> int:
+    """Memory in retained sponges, free again once the target and drafter are loaded."""
+    return sum(
+        chunk.numel() * chunk.element_size()
+        for model in _SPONGE_HOLDERS
+        for chunk in getattr(model, "_direct_buddy_sponge", None) or ()
+    )
 
 
 def release_held_buddy_sponges(device: torch.device | None = None) -> None:
@@ -1234,6 +1246,7 @@ def bind_weight_arena(
         if retain_sponge and sponge:
             model._direct_buddy_sponge = sponge
             model._direct_buddy_sponge_target_bsz = sponge_target_bsz
+            _SPONGE_HOLDERS.add(model)
             kept_sponge = True
     finally:
         cpu_snapshots.clear()
@@ -1246,6 +1259,35 @@ def bind_weight_arena(
             trim_host_heap()
 
     return arena
+
+
+def _sync_tp_after_direct_weight_load(error: str | None = None) -> None:
+    """Align TP ranks over the CPU/Gloo group after ``O_DIRECT`` weight I/O so
+    heterogeneous NVMe read speeds across nodes never burn fail-closed RDMA
+    collective timeouts during ``process_weights_after_loading`` (e.g.
+    ``Engram.wkv.gather_sp_shards``). Exchanges per-rank error status so a rank
+    that fails during weight I/O releases its peers immediately instead of
+    stranding them on a one-sided barrier."""
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group, model_parallel_is_initialized
+
+    if not model_parallel_is_initialized() or not dist.is_initialized():
+        return
+    tp_group = get_tp_group()
+    world_size = int(getattr(tp_group, "world_size", 1) or 1)
+    if world_size <= 1:
+        return
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is None:
+        return
+    outcomes: list[str | None] = [None] * world_size
+    dist.all_gather_object(outcomes, error, group=cpu_group)
+    if error is None:
+        failures = [f"rank {idx}: {msg}" for idx, msg in enumerate(outcomes) if msg]
+        if failures:
+            raise RuntimeError(
+                "peer TP rank failed during direct weight load: " + "; ".join(failures)
+            )
 
 
 class DirectModelLoader(DefaultModelLoader):
@@ -1449,16 +1491,28 @@ class DirectModelLoader(DefaultModelLoader):
         try:
             self._init_ep_weight_filter(model, model_config)
             self._init_mm_encoder_only_weight_filter(model, model_config)
-            loaded_weights = model.load_weights(
-                self.get_all_weights(model_config, model)
-            )
-            finish_weight_transfers()
+            try:
+                loaded_weights = model.load_weights(
+                    self.get_all_weights(model_config, model)
+                )
+                finish_weight_transfers()
+            except BaseException as exc:
+                if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    try:
+                        _sync_tp_after_direct_weight_load(f"{type(exc).__name__}: {exc}")
+                    except Exception:
+                        logger.debug(
+                            "TP cpu_group error-status sync failed while unwinding direct weight load failure",
+                            exc_info=True,
+                        )
+                raise
             self.counter_after_loading_weights = time.perf_counter()
             logger.info_once(
                 "Loading weights took %.2f seconds",
                 self.counter_after_loading_weights
                 - self.counter_before_loading_weights,
             )
+            _sync_tp_after_direct_weight_load(None)
             default_enable_weights_track = (
                 model_config.quantization is None and loaded_weights is not None
             )

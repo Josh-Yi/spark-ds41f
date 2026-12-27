@@ -1018,11 +1018,109 @@ def benchmark_reference_problems(cluster: dict, nodes: dict) -> list[str]:
 
 
 
+def batch_invariance_problems(report: dict) -> list[str]:
+    """Intra-run temperature-0 batch-invariance failures in suites.decode.samples.
+
+    Every decode concurrency point repeats one temperature-0 prompt, so every request at
+    c1..cN must match that prompt's c1 solo output_sha256 (and have distinct_outputs <= 1).
+    """
+    samples = ((report.get("suites") or {}).get("decode") or {}).get("samples") or {}
+    if not isinstance(samples, dict):
+        return []
+    solo_by_case: dict[str, str] = {}
+    problems: list[str] = []
+
+    for point, point_samples in sorted(samples.items()):
+        case, sep, width = point.rpartition("-c")
+        if sep != "-c" or width != "1" or not isinstance(point_samples, list):
+            continue
+        hashes: list[str] = [
+            req["output_sha256"]
+            for sample in point_samples if isinstance(sample, dict)
+            for req in (sample.get("requests") or []) if isinstance(req, dict) and req.get("output_sha256")
+        ]
+        uniq = sorted(set(hashes))
+        if len(uniq) > 1:
+            problems.append(
+                f"{point} solo temperature-0 output was not repeatable ({len(uniq)} distinct hashes: "
+                f"{', '.join(h[:12] for h in uniq[:4])})"
+            )
+        elif len(uniq) == 1:
+            solo_by_case[case] = uniq[0]
+
+    for point, point_samples in sorted(samples.items()):
+        if not isinstance(point_samples, list):
+            continue
+        case, sep, width = point.rpartition("-c")
+        is_c1 = sep == "-c" and width == "1"
+        solo_hash = solo_by_case.get(case) if sep == "-c" and width.isdigit() else None
+        for si, sample in enumerate(point_samples):
+            if not isinstance(sample, dict):
+                continue
+            reqs = sample.get("requests") or []
+            recorded_hashes = [
+                (ri, req["output_sha256"])
+                for ri, req in enumerate(reqs)
+                if isinstance(req, dict) and req.get("output_sha256")
+            ]
+            if solo_hash is not None and not is_c1 and recorded_hashes:
+                for ri, h in recorded_hashes:
+                    if h != solo_hash:
+                        problems.append(
+                            f"{point} sample[{si}] request[{ri}] output {h[:12]} "
+                            f"differs from solo {case}-c1 {solo_hash[:12]}"
+                        )
+            elif len({h for _, h in recorded_hashes}) > 1:
+                if not is_c1:
+                    uniq = sorted({h[:12] for _, h in recorded_hashes})
+                    problems.append(
+                        f"{point} sample[{si}] produced {len(uniq)} distinct temperature-0 outputs "
+                        f"({', '.join(uniq[:4])})"
+                    )
+            elif (sample.get("distinct_outputs") or 0) > 1:
+                problems.append(
+                    f"{point} sample[{si}] recorded distinct_outputs={sample['distinct_outputs']} at temperature 0"
+                )
+    return problems
+
+
+def changed_text_points(report: dict, reference: dict | None) -> list[str]:
+    """Decode points whose generated text is not the reference's. A point repeats one prompt,
+    so its tokens per step, and with them its tok/s, belong to that one text."""
+
+    def texts(run: dict) -> dict[str, set[str]]:
+        samples = ((run.get("suites") or {}).get("decode") or {}).get("samples") or {}
+        return {
+            point: {
+                request["output_sha256"]
+                for sample in point_samples
+                for request in sample.get("requests") or []
+                if request.get("output_sha256")
+            }
+            for point, point_samples in samples.items()
+        }
+
+    ours, theirs = texts(report), texts(reference or {})
+    return [
+        point for point, written in ours.items()
+        if written and theirs.get(point) and written.isdisjoint(theirs[point])
+    ]
+
+
 def bench_rows(report: dict, reference: dict | None, tolerance: float) -> tuple[list[str], list[str]]:
     """Summary lines and regressions against the reference run: Sonar's rows of every suite,
     then each node's memory and temperatures (a node that spent time in thermal slowdown makes
     the run incomparable)."""
     lines, regressions = sonar.module("matrix").rows(report, reference, tolerance)
+    if invariance := batch_invariance_problems(report):
+        for problem in invariance:
+            lines.append(f"FAIL: temperature-0 batch invariance: {problem}")
+            regressions.append(f"temperature-0 batch invariance: {problem}")
+    if changed := changed_text_points(report, reference):
+        lines.append(
+            f"WARN: {', '.join(changed)} generated other text than the reference: "
+            "compare step_ms there, not tok/s, and take tok/s from the single-stream and c32 suites"
+        )
     for name, memory in report.get("memory", {}).items():
         lines.append(
             f"{name}: min MemAvailable {memory['min_available_gib']} GiB, "
@@ -1115,6 +1213,38 @@ def suite_reference(args: argparse.Namespace, cluster: dict, nodes: dict, defini
     return path, None
 
 
+SUITE_CHECK_SECONDS = 5
+SUITE_HALT_SECONDS = 60  # for a halted suite to write what it has
+
+
+def wait_watched(process: subprocess.Popen, memory: MemoryWatch, halted: list[str], halt) -> int:
+    """The suite's exit code. The watch halts on a breach by itself; that it still reports has
+    to be asked, a halt from before the process existed has to be passed on, and a suite
+    started from a background shell ignores the interrupt a halt sends."""
+    if halted:
+        process.send_signal(signal.SIGINT)
+    interrupted = False
+    halted_at = None
+    while True:
+        try:
+            return process.wait(timeout=SUITE_CHECK_SECONDS)
+        except subprocess.TimeoutExpired:
+            if not halted:
+                try:
+                    memory.check()
+                except BenchAbort as error:
+                    halt(str(error))
+            elif halted_at is None:
+                halted_at = time.monotonic()
+            elif time.monotonic() - halted_at > SUITE_HALT_SECONDS:
+                process.terminate()
+        except KeyboardInterrupt:
+            if interrupted:
+                raise
+            interrupted = True
+            halt("interrupted")
+
+
 def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_name: str, config_path: Path,
                 fan_control: bool) -> int:
     """Run a Sonar suite (config/suites/<name>.json, a Sonar built-in, or a JSON file) on the
@@ -1192,6 +1322,9 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
         except BenchAbort as error:
             print(f"ERROR: {error}")
             return SUITE_REFUSED
+        if halted:
+            print("ERROR: halted before the suite started")
+            return SUITE_REFUSED
         handle, metadata = tempfile.mkstemp(suffix=".json")
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump({"identity": identity}, stream)
@@ -1212,11 +1345,7 @@ def bench_suite(args: argparse.Namespace, cluster: dict, nodes: dict, config_nam
             suite_env.pop("SPARK_BENCH_COOL", None)
         try:
             child["process"] = subprocess.Popen(argv, cwd=ROOT, env=suite_env)
-            try:
-                returncode = child["process"].wait()
-            except KeyboardInterrupt:
-                halt("interrupted")
-                returncode = child["process"].wait()
+            returncode = wait_watched(child["process"], memory, halted, halt)
         finally:
             os.unlink(metadata)
         code = SUITE_FAILED if returncode or halted else 0

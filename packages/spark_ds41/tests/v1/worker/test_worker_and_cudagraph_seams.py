@@ -163,6 +163,29 @@ def test_token_counts_empty_batch():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_token_counts_unpadded_length_when_num_sampled_is_none():
+    """Under CUDAGraphMode.FULL, seq_lens is padded (e.g. 8) while idx_mapping
+    has length num_reqs (e.g. 7); num_sampled=None must allocate num_reqs."""
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+
+    seq_lens = torch.tensor(
+        [25, 30, 10, 40, 50, 60, 70, 0], device="cuda", dtype=torch.int32
+    )
+    cu_num_logits = torch.arange(8, device="cuda", dtype=torch.int32)
+    idx_mapping = torch.arange(7, device="cuda", dtype=torch.int32)
+    prefill_len = torch.tensor(
+        [20, 20, 20, 20, 20, 20, 20, 20], device="cuda", dtype=torch.int32
+    )
+    actual, rejected = get_num_sampled_and_rejected(
+        None, seq_lens, cu_num_logits, idx_mapping, prefill_len
+    )
+    assert actual.shape == (7,)
+    assert rejected.shape == (7,)
+    assert actual.tolist() == [1, 1, 0, 1, 1, 1, 1]
+    assert rejected.tolist() == [0, 0, 0, 0, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_token_counts_preserve_capacity_tail_and_accept_full_dead_cut_buffer():
     from spark_ds41.sampling.tilelang_token_counts import count_tokens
 
@@ -2317,11 +2340,67 @@ def test_post_prefill_cache_flush_only_in_sample_tokens_not_last_pp_execute_mode
 
     # Flush trigger must guard on eager NONE mode + large prefill or encoder inputs.
     assert "batch_desc.cg_mode == CUDAGraphMode.NONE" in exec_src
-    assert "input_batch.num_tokens_after_padding > max_cg_tokens" in exec_src
+    assert "self._spark_post_prefill_flush_due(" in exec_src
     # Last-PP flush lives at the end of sample_tokens(), not between PP return and layer_progress.reply().
     assert "reclaim_uma_memory" in samp_src
     after_pp = exec_src.split("return relayed", 1)[1]
     assert "reclaim_uma_memory" not in after_pp
+
+
+def test_post_prefill_flush_waits_for_the_last_chunk_of_a_large_prefill(monkeypatch):
+    import spark_ds41.worker.mem_utils as mem_utils
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+
+    def step(computed, scheduled, prompt, req_id="req-long"):
+        state = SimpleNamespace(
+            req_ids=[req_id],
+            num_computed_prefill_tokens_np=np.array([computed]),
+            num_scheduled_tokens=np.array([scheduled], dtype=np.int32),
+            prefill_len_np=np.array([prompt]),
+        )
+        return runner._spark_post_prefill_flush_due(state, scheduled, 192)
+
+    prompt, chunk = 131072, 18432
+    due = []
+    for idx, c in enumerate(range(0, prompt, chunk)):
+        due.append(step(c, min(chunk, prompt - c), prompt, req_id="req-131k"))
+        if idx == 2:
+            # An interleaved 500-token short arrival under prefill_yield="short"
+            # while req-131k is paused between chunks must NOT flush mid-prefill.
+            assert step(0, 500, 500, req_id="req-short-probe") is False
+    assert due == [False] * 7 + [True]  # the last chunk is only 2,048 tokens
+    assert step(0, 2048, 2048, req_id="req-turn") is False  # peak was reset
+    assert step(0, 8192, 8192, req_id="req-8k") is True
+
+    # Aborted chunked prefill beside an active decode request arms pending flush
+    # for the next FULL decode step and resets peak so later short turns stay fast.
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"req-abort": 0, "req-decode": 1}
+    )
+    runner._pending_post_prefill_cache_flush = False
+    assert step(0, chunk, prompt, req_id="req-abort") is False
+    runner._spark_clear_paused_prefill({"req-abort"})
+    assert runner._pending_post_prefill_cache_flush is True
+    assert runner._prefill_peak_tokens == 0
+    assert step(0, 1024, 1024, req_id="req-after-abort") is False
+
+    # Aborted chunked prefill with no remaining active requests reclaims UMA
+    # memory immediately rather than leaving blocks cached on an idle server.
+    reclaimed = []
+    monkeypatch.setattr(
+        mem_utils,
+        "reclaim_uma_memory",
+        lambda dev, synchronize=False: reclaimed.append((dev, synchronize)),
+    )
+    runner.device = torch.device("cpu")
+    runner.req_states = SimpleNamespace(req_id_to_index={"req-idle-abort": 0})
+    runner._pending_post_prefill_cache_flush = False
+    assert step(0, chunk, prompt, req_id="req-idle-abort") is False
+    runner._spark_clear_paused_prefill({"req-idle-abort"})
+    assert runner._pending_post_prefill_cache_flush is False
+    assert runner._prefill_peak_tokens == 0
+    assert reclaimed == [(torch.device("cpu"), False)]
 
 
 def test_set_dummy_context_with_padded_num_reqs():

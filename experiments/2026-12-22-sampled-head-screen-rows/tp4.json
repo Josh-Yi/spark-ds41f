@@ -1,0 +1,15 @@
+{
+  "notes": "Sampled steps of up to 64 rows screen the output head with its 8-bit copy. On the mid-size-prompts-pass commit.",
+  "extends": {
+    "config": "experiments/2026-12-22-candidate-88-performance/r6-control/tp4.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-22-sampled-head-screen-rows/upstreams.lock.json",
+    "container": {
+      "image": "spark-ds41f:exp-candidate-88-performance-r6",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "94a4216b91c1fb14cd49b5bbe801d83a4ff13744e0638d68a8355a1fec2beb46"
+      }
+    }
+  }
+}

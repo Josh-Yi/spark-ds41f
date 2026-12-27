@@ -373,7 +373,7 @@ def test_reasoning_unchanged_with_dsml_closers(tokenizer, case_name: str) -> Non
         assert _calls_of(ns) == [("write_file", {"path": "a.txt", "content": "ok"})]
 
 
-def test_kill_switch_restores_previous_parser_and_fails_fixed(
+def test_the_stock_parser_fails_the_fixed_cases(
     tokenizer, tokenizer_path: str
 ) -> None:
     probe = f"""
@@ -381,6 +381,8 @@ import json, sys
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 import tests.conftest  # noqa: F401
 from vllm.exceptions import GenerationError
+from vllm.parser import deepseek_v41
+deepseek_v41._STRUCTURAL_ACTIVE = False  # the stock engine
 from vllm.tokenizers import get_tokenizer
 from tests.parser.test_deepseek_v41_structural_closers import (
     CASES, UNCHANGED, FIXED, _run_nonstream, _run_stream, _calls_of,
@@ -399,26 +401,24 @@ for k in sorted(UNCHANGED | set(FIXED)):
     out[k] = {{"ns": ns, "s1": s1}}
 print(json.dumps(out))
 """
-    env = dict(os.environ, VLLM_DSV41_STRUCTURAL_DSML="0")
     proc = subprocess.run(
         [sys.executable, "-c", probe],
-        env=env,
         check=True,
         capture_output=True,
         text=True,
     )
     from vllm.exceptions import GenerationError
 
-    kill = json.loads(proc.stdout)
+    stock = json.loads(proc.stdout)
     for k in UNCHANGED:
-        assert kill[k]["ns"] == _run_nonstream(tokenizer, CASES[k])
+        assert stock[k]["ns"] == _run_nonstream(tokenizer, CASES[k])
         if k in TRUNCATION:
             with pytest.raises(GenerationError, match="incomplete DSML parameter"):
                 _run_stream(tokenizer, CASES[k], 1)
         else:
-            assert kill[k]["s1"] == _run_stream(tokenizer, CASES[k], 1)
+            assert stock[k]["s1"] == _run_stream(tokenizer, CASES[k], 1)
     for k, expected in FIXED.items():
-        assert _calls_of(kill[k]["ns"]) != expected, f"instrument check failed on {k}"
+        assert _calls_of(stock[k]["ns"]) != expected, f"instrument check failed on {k}"
 
 
 def _bpe_spelled_ids(tok, text: str) -> list[int]:
@@ -630,3 +630,42 @@ def test_headless_parameter_recovery_and_forced_tool_choice(tokenizer, chunk) ->
         fr, fc, fcalls = _run_serving(tokenizer, forced_ids, tool_choice=tc, chunk=chunk)
         assert fr == f"Mention {S} in reasoning." and fc == ""
         assert fcalls == [("set_cfg", {"n": 11})]
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "fast", "", "CHAT", 1, False, []])
+def test_explicit_invalid_thinking_mode_is_rejected(mode):
+    from vllm.tokenizers.deepseek_v41_encoding import with_thinking_mode
+
+    with pytest.raises(ValueError, match="thinking_mode"):
+        with_thinking_mode({"thinking_mode": mode})
+
+
+@pytest.mark.parametrize("mode,enabled", [("chat", False), ("thinking", True)])
+def test_explicit_thinking_mode_overrides_aliases_without_mutation(mode, enabled):
+    from vllm.tokenizers.deepseek_v41_encoding import with_thinking_mode
+
+    options = dict(thinking_mode=mode, thinking=not enabled, enable_thinking=not enabled,
+                   reasoning_effort="none")
+    original = options.copy()
+    resolved = with_thinking_mode(options)
+    assert resolved["thinking"] is enabled
+    assert resolved["enable_thinking"] is enabled
+    assert "reasoning_effort" not in resolved
+    assert options == original
+    assert with_thinking_mode({"thinking": False}) == {"thinking": False}
+
+
+@pytest.mark.parametrize("mode", ["chat", "thinking"])
+def test_prompt_and_reply_agree_on_explicit_thinking_mode(tokenizer, mode):
+    enabled = mode == "thinking"
+    controls = dict(thinking_mode=mode, thinking=not enabled, enable_thinking=not enabled)
+    prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "question"}],
+        tokenize=False, add_generation_prompt=True, **controls,
+    )
+    assert prompt.endswith("<think>" if enabled else "</think>")
+    parser = DeepSeekV41ParserReasoningAdapter(tokenizer, chat_template_kwargs=controls)
+    raw = "plan</think>answer" if enabled else "answer"
+    reasoning, content = parser.extract_reasoning(raw, _req())
+    assert (reasoning or "").strip() == ("plan" if enabled else "")
+    assert content.strip() == "answer"

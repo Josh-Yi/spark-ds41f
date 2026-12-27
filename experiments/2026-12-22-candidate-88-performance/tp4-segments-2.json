@@ -1,0 +1,6 @@
+{
+  "notes": "Pause long prefills every two layers instead of three.",
+  "extends": {
+    "config": "experiments/2026-12-22-candidate-88-performance/segments-2/tp4.json"
+  }
+}

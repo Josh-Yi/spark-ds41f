@@ -29,13 +29,14 @@ and ``--shape`` overrides either for planning.
 ``resolve`` returns the same concrete cluster configuration a per-shape file
 used to be, so everything downstream reads one form. Derived values are not
 written by hand: the tensor-parallel size is the node count, CUDA-graph
-capture sizes run up to streams x (1 + drafts), and the long-prefill threshold
-leaves every stream's decode and draft rows beside a whole chunk.
+capture sizes run up to the rows of the largest decode step (``decode_rows``), and the
+long-prefill threshold leaves those rows beside a whole chunk.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
@@ -48,7 +49,6 @@ NODES_FILE = "config/nodes.json"
 NODE_MAP_EXAMPLES = {
     NODES_FILE: "config/nodes.example.json",
     "config/nodes-direct2.local.json": "config/examples/nodes-direct2.json",
-    "config/nodes-pp2-tp2.local.json": "config/examples/nodes-pp2-tp2.json",
     "config/nodes-ring4.local.json": "config/examples/nodes-ring4.json",
     "config/nodes-switched.local.json": "config/examples/nodes-switched.json",
     "config/nodes-switched2.local.json": "config/examples/nodes-switched2.json",
@@ -62,18 +62,21 @@ NODE_MAP_EXAMPLES = {
 # The recipe values a site may name for itself in SITE_FILE, without a commit.
 SITE_SOCKET_ENVIRONMENT_KEYS = ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME")
 PROMPT_REPLAY_ENV = "VLLM_DS41_CED_REPLAY_WINDOW"
-SITE_RUNTIME_ENVIRONMENT_KEYS = (PROMPT_REPLAY_ENV,)
+MEDIA_DECODE_BYTES_ENV = "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"
+SITE_RUNTIME_ENVIRONMENT_KEYS = (PROMPT_REPLAY_ENV, MEDIA_DECODE_BYTES_ENV)
 SITE_ENVIRONMENT_KEYS = (*SITE_SOCKET_ENVIRONMENT_KEYS, *SITE_RUNTIME_ENVIRONMENT_KEYS)
 CED_REPLAY_WINDOW_MIN = 128
 SITE_SETTINGS = {
     "distributed": ("master_addr",),
     "host": ("home", "fan_control"),
     "deployment": ("path", "repository", "branch"),
-    "ced": ("replay_window", "prefix_extend"),
+    "ced": ("replay_window",),
     "environment": SITE_ENVIRONMENT_KEYS,
+    "server": ("api_key",),
 }
-# The site settings that are true or false; ced.replay_window is an int >= 128; the others are non-empty strings.
-SITE_SWITCHES = {("host", "fan_control"), ("ced", "prefix_extend")}
+# The site settings that are true or false; ced.replay_window is an int >= 128; server.api_key
+# may be empty; the others are non-empty strings.
+SITE_SWITCHES = {("host", "fan_control")}
 
 
 def ced_replay_window_problem(value: object) -> str | None:
@@ -81,6 +84,16 @@ def ced_replay_window_problem(value: object) -> str | None:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value) or int(value) < CED_REPLAY_WINDOW_MIN:
         return (
             f"environment.{PROMPT_REPLAY_ENV} must be an integer string >= {CED_REPLAY_WINDOW_MIN} "
+            f"(got {value!r})"
+        )
+    return None
+
+
+def media_decode_bytes_problem(value: object) -> str | None:
+    """Validate VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES (positive decimal integer byte string)."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+        return (
+            f"environment.{MEDIA_DECODE_BYTES_ENV} must be a positive integer byte string "
             f"(got {value!r})"
         )
     return None
@@ -168,24 +181,26 @@ ADDITIONAL_FEATURE_KEYS = (
     "ced",
     "scheduler",
     "l2_prefetch",
+    "sp_prefill",
+    "c1_dinkelbach",
+    "direct_roce",
     "expert_offload",
-    "pipeline_parallel",
     "sink",
     "sparse_kv_pool",
     "lite",
 )
 TYPED_FEATURE_KEYS = (*ADDITIONAL_FEATURE_KEYS, "kv_offload")
 # Keys a shape may set beside its sizing; anything else belongs to every shape.
-SHAPE_KEYS = {"extends", "nodes", "pipeline_parallel_size", "nodes_config", "fabric", "sizing",
-              "cudagraph_mode", "drafts", "speculative", "environment", "host", "engram_on_disk",
+SHAPE_KEYS = {"extends", "nodes", "nodes_config", "fabric", "sizing",
+              "cudagraph_mode", "drafts", "usual_drafts", "speculative", "environment", "host", "engram_on_disk",
               *TYPED_FEATURE_KEYS, "glp", "lora", "ultra", "benchmark_reference", "notes"}
 # Top-level keys an arm overlay's ``set`` block may name (fail-closed against silent no-ops).
 OVERLAY_SET_KEYS = frozenset({
     "build", "container", "deployment", "distributed", "drafter", "drafters",
     "drafts", "engram_on_disk", "environment", "fabric", "generation_defaults",
     "glp", "host", "lora", "model", "models", "nodes", "nodes_config",
-    "pipeline_parallel_size", "promoted_baseline", "serve_args", "sizing",
-    "speculative", "ultra", "upstreams_config", *TYPED_FEATURE_KEYS,
+    "promoted_baseline", "serve_args", "sizing",
+    "speculative", "ultra", "upstreams_config", "usual_drafts", *TYPED_FEATURE_KEYS,
 })
 OVERLAY_SIZING_KEYS = frozenset((*SIZING_KEYS, "memory_gib", "engram_on_disk", "renderer_num_workers"))
 _SIZING_FLAGS = {
@@ -253,11 +268,21 @@ def is_recipe(cluster: dict) -> bool:
 
 
 def capture_sizes(max_size: int) -> list[int]:
-    """The CUDA-graph capture ladder up to ``max_size``: 1-4, 6, 8, then every 4th to 32, then
-    every 8th, ending at ``max_size`` itself. vLLM refuses a ladder whose largest size is not
-    ``--max-cudagraph-capture-size``, so a stream count whose rows fall between two steps
-    (6 streams x 6 rows = 36) adds its own last step (#434)."""
-    ladder = [1, 2, 3, 4, 6, 8, *range(12, 33, 4), *range(40, max_size + 1, 8)]
+    """The CUDA-graph capture ladder up to ``max_size``: 1-4, 6, 8, every 4th to 32, every
+    8th to 192, then every 16th, ending at ``max_size`` itself. vLLM refuses a ladder whose
+    largest size is not ``--max-cudagraph-capture-size``, so a stream count whose rows fall
+    between two steps (6 streams x 6 rows = 36) adds its own last step (#434)."""
+    ladder = [
+        1,
+        2,
+        3,
+        4,
+        6,
+        8,
+        *range(12, 33, 4),
+        *range(40, min(max_size, 192) + 1, 8),
+        *range(208, max_size + 1, 16),
+    ]
     return [*(size for size in ladder if size < max_size), max_size]
 
 
@@ -266,6 +291,24 @@ def _argument(args: list[str], flag: str) -> str | None:
         return None
     at = args.index(flag) + 1
     return args[at] if at < len(args) else None
+
+
+# The most streams that draft past ``usual_drafts`` in a step.
+LONG_DRAFT_STREAMS = 2
+
+
+def decode_rows(streams: int, drafts: int, usual: object = None) -> int:
+    """The rows of the largest decode step: a row for each stream and one for each draft.
+
+    ``usual`` (``usual_drafts``) belongs to an image whose scheduler picks the depth each
+    step. Its streams draft that many, and up to ``LONG_DRAFT_STREAMS`` of them ``drafts``
+    where the text earns it. The engine sizes itself by the same rule
+    (``spark_ds41.scheduler.draft_depth.decode_rows``)."""
+    if usual is None:
+        return streams * (1 + drafts)
+    if not _is_int(usual) or usual < 1:
+        raise SystemExit(f"usual_drafts must be a positive integer, got {usual!r}")
+    return max(streams * (1 + min(usual, drafts)), min(streams, LONG_DRAFT_STREAMS) * (1 + drafts))
 
 
 def capture_problems(cluster: dict) -> tuple[list[str], list[str]]:
@@ -291,8 +334,10 @@ def capture_problems(cluster: dict) -> tuple[list[str], list[str]]:
     if not sizes or maximum is None or streams is None:
         return [], []
     drafts = int(speculative.get("num_speculative_tokens", 0)) if speculative else 0
-    rows = int(streams) * (1 + drafts)
-    rule = f"sizing.max_num_seqs ({streams}) x (1 + {drafts} drafts) = {rows} rows"
+    usual = cluster.get("usual_drafts")
+    rows = decode_rows(int(streams), drafts, usual)
+    per_stream = drafts if usual is None else min(usual, drafts)
+    rule = f"sizing.max_num_seqs ({streams}) x (1 + {per_stream} drafts) = {rows} rows"
     largest, maximum = max(sizes), int(maximum)
     if largest != maximum:
         return [f"the CUDA-graph capture sizes end at {largest} and --max-cudagraph-capture-size is "
@@ -310,6 +355,9 @@ def shape_entry(recipe: dict, name: str) -> dict:
     if name not in shapes:
         raise SystemExit(f"unknown shape {name!r}; the recipe defines {', '.join(sorted(shapes))}")
     entry = shapes[name]
+    if "pipeline_parallel_size" in entry:
+        raise SystemExit(f"shape {name} runs pipeline stages, which this version no longer has: "
+                         "use a tp shape, or the release that defines it")
     unknown = set(entry) - SHAPE_KEYS
     if unknown:
         raise SystemExit(f"shape {name}: {', '.join(sorted(unknown))} belong to every shape, not one")
@@ -808,7 +856,7 @@ PREFILL_LAYER_SEGMENTS_KEYS = frozenset({
     "boundaries",
     "max_interleave_steps",
 })
-L2_PREFETCH_KEYS = frozenset({"enabled", "wo_mb", "ffn_mb", "next_mb", "grid", "wo_bands"})
+L2_PREFETCH_KEYS = frozenset({"enabled", "wo_mb", "ffn_mb", "next_mb", "grid", "wo_bands", "max_tokens"})
 EXPERT_OFFLOAD_KEYS = frozenset({
     "slots",
     "global_pool",
@@ -826,7 +874,6 @@ EXPERT_OFFLOAD_KEYS = frozenset({
     "offload_dspark",
     "dspark_slots",
 })
-PIPELINE_PARALLEL_KEYS = frozenset({"sparknet_p2p"})
 SINK_KEYS = frozenset({
     "enabled",
     "rejection",
@@ -844,7 +891,6 @@ KV_OFFLOAD_KEYS = frozenset({
     "min_offload_tokens",
     "read_qd",
     "write_qd",
-    "verify_crc",
     "failure_policy",
     "eviction_policy",
     "defer_stores_during_expert_io",
@@ -957,9 +1003,7 @@ def _has_typed_features(cluster: dict) -> bool:
     if _has_legacy_lite_env(cluster):
         return True
     host = cluster.get("host")
-    return isinstance(host, dict) and (
-        "display_carveout_weights" in host or "roce_aux_efficiency_cores" in host
-    )
+    return isinstance(host, dict) and "display_carveout_weights" in host
 
 
 def _validate_ced(ced: object) -> dict[str, object]:
@@ -973,10 +1017,14 @@ def _validate_ced(ced: object) -> dict[str, object]:
         raise SystemExit(
             f"ced.replay_window must be an integer >= {CED_REPLAY_WINDOW_MIN}, got {replay_window!r}"
         )
-    prefix_extend = ced.get("prefix_extend", False)
-    if not isinstance(prefix_extend, bool):
-        raise SystemExit(f"ced.prefix_extend must be true or false, got {prefix_extend!r}")
-    return {"replay_window": replay_window, "prefix_extend": prefix_extend}
+    out: dict[str, object] = {"replay_window": replay_window}
+    # Only for images up to candidate-88 r7, which leave it off unless told: later ones
+    # always extend a prefix and refuse false.
+    if "prefix_extend" in ced:
+        if not isinstance(ced["prefix_extend"], bool):
+            raise SystemExit(f"ced.prefix_extend must be true or false, got {ced['prefix_extend']!r}")
+        out["prefix_extend"] = ced["prefix_extend"]
+    return out
 
 
 def _validate_prefill_layer_segments(cfg: object) -> dict[str, object] | None:
@@ -1074,11 +1122,12 @@ def _validate_l2_prefetch(l2: object) -> dict[str, object]:
             if not _is_finite_number(val) or val <= 0:
                 raise SystemExit(f"l2_prefetch.{key} must be a positive finite number, got {val!r}")
             out[key] = val
-    if "grid" in l2:
-        grid = l2["grid"]
-        if not _is_int(grid) or grid < 1:
-            raise SystemExit(f"l2_prefetch.grid must be an integer >= 1, got {grid!r}")
-        out["grid"] = grid
+    for key in ("grid", "max_tokens"):
+        if key in l2:
+            val = l2[key]
+            if not _is_int(val) or val < 1:
+                raise SystemExit(f"l2_prefetch.{key} must be an integer >= 1, got {val!r}")
+            out[key] = val
     if "wo_bands" in l2:
         bands = l2["wo_bands"]
         if bands is not None:
@@ -1141,21 +1190,6 @@ def _validate_expert_offload(offload: object) -> dict[str, object] | None:
         if not _is_finite_number(val) or not (0 < val <= 1):
             raise SystemExit(f"expert_offload.lru_window_frac must be in (0, 1], got {val!r}")
         out["lru_window_frac"] = val
-    return out
-
-
-def _validate_pipeline_parallel(pp_cfg: object) -> dict[str, object]:
-    if not isinstance(pp_cfg, dict):
-        raise SystemExit("pipeline_parallel must be an object")
-    unknown = sorted(set(pp_cfg) - PIPELINE_PARALLEL_KEYS)
-    if unknown:
-        raise SystemExit(f"pipeline_parallel has unsupported keys: {', '.join(unknown)}")
-    out: dict[str, object] = {}
-    if "sparknet_p2p" in pp_cfg:
-        val = pp_cfg["sparknet_p2p"]
-        if not isinstance(val, bool):
-            raise SystemExit(f"pipeline_parallel.sparknet_p2p must be true or false, got {val!r}")
-        out["sparknet_p2p"] = val
     return out
 
 
@@ -1265,11 +1299,11 @@ def _validate_lite_tau_switch(raw_tau: object, field: str) -> float | None:
     return None if tau_val == 0.0 else tau_val
 
 
-def _validate_lite_gcouple_switch(raw_gcouple: object, field: str) -> float | None:
+def _validate_lite_gcouple_switch(raw_gcouple: object, field: str) -> float | bool | None:
     if raw_gcouple is None or raw_gcouple is False:
         return None
     if raw_gcouple is True:
-        return 0.8
+        return True  # the image's own default
     if not _is_finite_number(raw_gcouple) or not (0.0 <= float(raw_gcouple) <= 2.0):
         raise SystemExit(
             f"{field} must be a boolean, a finite number in [0, 2.0], or null, got {raw_gcouple!r}"
@@ -1301,7 +1335,7 @@ def _validate_lite_speculative(spec_cfg: object) -> tuple[dict[str, object], boo
         spec_dict: dict[str, object] = {
             "relax_acceptance": spec_cfg,
             "dead_rows_tau": 0.30 if spec_cfg else None,
-            "gcouple_scale": 0.8 if spec_cfg else None,
+            "gcouple_scale": spec_cfg,
         }
     elif isinstance(spec_cfg, dict):
         unknown = sorted(set(spec_cfg) - LITE_SPECULATIVE_KEYS)
@@ -1351,7 +1385,7 @@ def _validate_lite_speculative(spec_cfg: object) -> tuple[dict[str, object], boo
         spec_dict.get("dead_rows_tau", 0.30), "lite.speculative.dead_rows_tau"
     )
     gcouple_scale = _validate_lite_gcouple_switch(
-        spec_dict.get("gcouple_scale", 0.8), "lite.speculative.gcouple_scale"
+        spec_dict.get("gcouple_scale", True), "lite.speculative.gcouple_scale"
     )
 
     has_custom_thresholds = (
@@ -1554,9 +1588,7 @@ def _validate_lite(lite_cfg: object) -> dict[str, object] | None:
         out["dead_rows_tau"] = (
             True if tau_val == 0.30 else (False if tau_val is None else tau_val)
         )
-        out["gcouple_scale"] = (
-            True if gc_val == 0.8 else (False if gc_val is None else gc_val)
-        )
+        out["gcouple_scale"] = False if gc_val is None else gc_val
     if effort is not None:
         out["reasoning_effort"] = effort
     if budget is not None:
@@ -1687,11 +1719,6 @@ def _validate_kv_offload(kv_cfg: object) -> dict[str, object] | None:
             if not _is_int(val) or val < 1:
                 raise SystemExit(f"kv_offload.{key} must be an integer >= 1, got {val!r}")
             out[key] = val
-    if "verify_crc" in kv_cfg and kv_cfg["verify_crc"] is not None:
-        val = kv_cfg["verify_crc"]
-        if not isinstance(val, bool):
-            raise SystemExit(f"kv_offload.verify_crc must be true or false, got {val!r}")
-        out["verify_crc"] = val
     if "eviction_policy" in kv_cfg and kv_cfg["eviction_policy"] is not None:
         val = kv_cfg["eviction_policy"]
         if val not in ("leaf_first", "lru"):
@@ -1753,6 +1780,11 @@ def _validate_kv_offload(kv_cfg: object) -> dict[str, object] | None:
     return out
 
 
+def validated_kv_offload(cluster: dict) -> dict[str, object] | None:
+    """The ``kv_offload`` settings with their defaults, or None when it is off."""
+    return _validate_kv_offload(cluster.get("kv_offload"))
+
+
 def _validate_sparse_kv_pool(raw: object) -> dict[str, object] | None:
     if raw is None or raw is False:
         return None
@@ -1803,6 +1835,34 @@ def _validate_sparse_kv_pool(raw: object) -> dict[str, object] | None:
     return out
 
 
+def with_kv_identity(cluster: dict) -> list[str]:
+    """``serve_args`` as the engine is started with them: ``--kv-transfer-config`` also says
+    which boots may read each other's KV blocks from disk. Rendered at the start, not in the
+    profile, because it covers all the container gets, the site's own values included."""
+    args = list(cluster["serve_args"])
+    if "--kv-transfer-config" not in args:
+        return args
+    at = args.index("--kv-transfer-config")
+    transfer = json.loads(args[at + 1])
+    if transfer["kv_load_failure_policy"] != "recompute":
+        return args  # A block that did not survive would fail the request.
+    others = args[:at] + args[at + 2 :]
+    container, environment = cluster["container"], cluster.get("environment", {})
+    started = [container["image"], container.get("expected_labels"), container["mounts"], environment, others]
+    # What can be replaced in place: the weights and the adapter (their own directories, not
+    # the hub around them), the steering file and any mounted source file. A "rw" mount holds
+    # what the engine itself writes.
+    paths = {target for _, target, mode in container["mounts"]
+             if mode == "ro" and target not in (*MODEL_MOUNTS, LORA_TARGET)}
+    paths.update(path for path in (others[0], environment.get(LORA_DIR)) if path and path.startswith("/"))
+    transfer["kv_connector_extra_config"].update(
+        nvme_identity_paths=sorted(paths),
+        nvme_profile_digest=hashlib.sha256(json.dumps(started, sort_keys=True).encode()).hexdigest(),
+    )
+    args[at + 1] = json.dumps(transfer, separators=(",", ":"), sort_keys=True)
+    return args
+
+
 def _with_kv_offload(cluster: dict, *, had_managed_kv_offload: bool = False) -> None:
     """Validate ``kv_offload`` and render ``--kv-transfer-config`` in ``serve_args``."""
     cfg = _validate_kv_offload(cluster.get("kv_offload")) if "kv_offload" in cluster else None
@@ -1821,8 +1881,6 @@ def _with_kv_offload(cluster: dict, *, had_managed_kv_offload: bool = False) -> 
             extra["nvme_read_qd"] = cfg["read_qd"]
         if "write_qd" in cfg:
             extra["nvme_write_qd"] = cfg["write_qd"]
-        if "verify_crc" in cfg:
-            extra["nvme_verify_crc"] = cfg["verify_crc"]
         if "eviction_policy" in cfg:
             extra["nvme_eviction_policy"] = cfg["eviction_policy"]
         if "defer_stores_during_expert_io" in cfg:
@@ -1892,6 +1950,33 @@ def _with_additional_config(
             "VLLM_IDLE_BURST_QUIET_MS",
             "VLLM_LATE_ADMISSION_LAYER",
         ))
+    if "c1_dinkelbach" in cluster:
+        if not isinstance(cluster["c1_dinkelbach"], bool):
+            raise SystemExit("c1_dinkelbach must be true or false")
+        additional["c1_dinkelbach"] = cluster["c1_dinkelbach"]
+    if "direct_roce" in cluster:
+        mode = cluster["direct_roce"]
+        # The strings hold part of the path back, for measuring one lever at a time.
+        if not (isinstance(mode, bool) or mode in ("one-step", "two-step")):
+            raise SystemExit('direct_roce must be true, false, "one-step" or "two-step"')
+        additional["direct_roce"] = mode
+    if cluster.get("sp_prefill") is not None:
+        sp = cluster["sp_prefill"]
+        if not isinstance(sp, dict) or set(sp) - {"moe_slice_tokens", "uneven_full_heads"}:
+            raise SystemExit("sp_prefill must be an object with only moe_slice_tokens and uneven_full_heads")
+        sp_out: dict[str, object] = {}
+        tokens = sp.get("moe_slice_tokens")
+        if tokens is not None:
+            if not _is_int(tokens) or tokens < 1:
+                raise SystemExit("sp_prefill.moe_slice_tokens must be an integer >= 1")
+            sp_out["moe_slice_tokens"] = tokens
+        uneven = sp.get("uneven_full_heads")
+        if uneven is not None:
+            if not isinstance(uneven, bool):
+                raise SystemExit("sp_prefill.uneven_full_heads must be true or false")
+            sp_out["uneven_full_heads"] = uneven
+        if sp_out:
+            additional["sp_prefill"] = sp_out
     if "l2_prefetch" in cluster:
         additional["l2_prefetch"] = _validate_l2_prefetch(cluster["l2_prefetch"])
         forbidden_env.update((
@@ -1909,15 +1994,6 @@ def _with_additional_config(
             additional["expert_offload"] = offload
         forbidden_env.update(("VLLM_DS41_OFFLOAD_DSPARK", "VLLM_DS41_DSPARK_SLOTS"))
         forbid_expert_prefix = True
-    if "pipeline_parallel" in cluster:
-        pp_cfg = _validate_pipeline_parallel(cluster["pipeline_parallel"])
-        if pp_cfg:
-            additional["pipeline_parallel"] = pp_cfg
-        forbidden_env.update((
-            "VLLM_PP_SPARKNET_P2P",
-            "VLLM_SINK_REJECTION",
-            "SPARK_DS41F_PP_USE_ENGINE_REQS",
-        ))
     if "sink" in cluster and cluster["sink"] is not None:
         sink_out = _validate_sink(cluster["sink"])
         if sink_out:
@@ -1945,12 +2021,6 @@ def _with_additional_config(
                 raise SystemExit(f"host.display_carveout_weights must be true or false, got {val!r}")
             additional["display_carveout_weights"] = val
             forbidden_env.add("SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS")
-        if "roce_aux_efficiency_cores" in host:
-            val = host["roce_aux_efficiency_cores"]
-            if not isinstance(val, bool):
-                raise SystemExit(f"host.roce_aux_efficiency_cores must be true or false, got {val!r}")
-            additional["roce_aux_efficiency_cores"] = val
-            forbidden_env.add("VLLM_ROCE_AUX_EFFICIENCY_CORES")
 
     args = list(cluster.get("serve_args", []))
     tau = _existing_dead_rows_tau(args) if dead_rows_tau is _KEEP_TAU else dead_rows_tau
@@ -2001,22 +2071,6 @@ def _with_additional_config(
         cluster["serve_args"] = args
 
 
-def _pp_shape_sets_late_admission(recipe: dict, name: str) -> bool:
-    shapes = recipe["shapes"]
-    cur: str | None = name
-    seen: set[str] = set()
-    while cur and cur not in seen:
-        seen.add(cur)
-        entry = shapes[cur]
-        if int(shape_entry(recipe, cur).get("pipeline_parallel_size", 1)) <= 1:
-            break
-        sched = entry.get("scheduler")
-        if isinstance(sched, dict) and "late_admission_layer" in sched:
-            return _is_int(sched["late_admission_layer"])
-        cur = entry.get("extends")
-    return False
-
-
 def _with_speculative(cluster: dict, shape: dict) -> tuple[object, object]:
     """Apply per-shape ``--speculative-config`` overrides (None removes a key; False strips the flag).
 
@@ -2058,28 +2112,6 @@ def _with_speculative(cluster: dict, shape: dict) -> tuple[object, object]:
     return tau_update, dq_update
 
 
-def _with_pipeline_parallel(cluster: dict, pp: int, nodes: int) -> None:
-    """Render ``--pipeline-parallel-size`` and ``--nnodes`` when ``pp > 1``.
-
-    Leaves ``pp == 1`` shapes byte-identical to their existing ``serve_args``.
-    """
-    if pp <= 1:
-        return
-    args = list(cluster["serve_args"])
-    if "--nnodes" in args:
-        args[args.index("--nnodes") + 1] = str(nodes)
-    else:
-        args.extend(["--nnodes", str(nodes)])
-    if "--pipeline-parallel-size" in args:
-        args[args.index("--pipeline-parallel-size") + 1] = str(pp)
-    elif "--tensor-parallel-size" in args:
-        at = args.index("--tensor-parallel-size") + 2
-        args[at:at] = ["--pipeline-parallel-size", str(pp)]
-    else:
-        args.extend(["--pipeline-parallel-size", str(pp)])
-    cluster["serve_args"] = args
-
-
 def _renderer_num_workers(sizing: dict) -> int:
     raw = sizing.get("renderer_num_workers", 8)
     if raw == "auto":
@@ -2098,20 +2130,16 @@ def values(recipe: dict, shape: dict) -> dict[str, str]:
     if missing:
         raise SystemExit(f"shape sizing lacks {', '.join(missing)}")
     nodes = int(shape["nodes"])
-    pp = int(shape.get("pipeline_parallel_size", 1))
-    if pp < 1 or nodes % pp != 0:
-        raise SystemExit(f"nodes ({nodes}) must be divisible by pipeline_parallel_size ({pp})")
-    tp = nodes // pp
     raw_drafts = shape.get("drafts", recipe["drafts"])
     if not _is_int(raw_drafts) or raw_drafts < 0:
         raise SystemExit(f"shape drafts must be a non-negative integer, got {raw_drafts!r}")
     drafts = 0 if shape.get("speculative") is False else int(raw_drafts)
-    rows = int(sizing["max_num_seqs"]) * (1 + drafts)
+    rows = decode_rows(int(sizing["max_num_seqs"]), drafts,
+                       shape.get("usual_drafts", recipe.get("usual_drafts")))
     on_disk = engram_on_disk(recipe, shape)
     transport = shape["fabric"].get("transport") if isinstance(shape.get("fabric"), dict) else None
     derived = {
-        "tensor_parallel_size": tp,
-        "pipeline_parallel_size": pp,
+        "tensor_parallel_size": nodes,
         "nnodes": nodes,
         "max_cudagraph_capture_size": rows,
         "cudagraph_capture_sizes": json.dumps(capture_sizes(rows), separators=(",", ":")),
@@ -2141,13 +2169,13 @@ def resolve(recipe: dict, name: str) -> dict:
             cluster.pop("lora", None)
     cluster["schema_version"] = 1
     cluster["shape"] = name
+    if "usual_drafts" in shape:
+        cluster["usual_drafts"] = shape["usual_drafts"]
     fill = values(recipe, shape)
     try:
         cluster["serve_args"] = [string.Template(arg).substitute(fill) for arg in recipe["serve_args"]]
     except KeyError as error:
         raise SystemExit(f"serve_args names ${{{error.args[0]}}}, which no shape value defines") from error
-    pp_size = int(fill["pipeline_parallel_size"])
-    _with_pipeline_parallel(cluster, pp_size, int(fill["nnodes"]))
     _with_engram_on_disk(cluster, engram_on_disk(recipe, shape))
     recipe_tau, recipe_dq = _with_speculative(cluster, recipe)
     shape_tau, shape_dq = _with_speculative(cluster, shape)
@@ -2183,10 +2211,6 @@ def resolve(recipe: dict, name: str) -> dict:
     cluster["environment"] = {
         k: v for k, v in {**recipe["environment"], **shape_env}.items() if v is not None
     }
-    if pp_size > 1:
-        cluster["environment"].pop("VLLM_LATE_ADMISSION_LAYER", None)
-        if isinstance(cluster.get("scheduler"), dict) and not _pp_shape_sets_late_admission(recipe, name):
-            cluster["scheduler"].pop("late_admission_layer", None)
     cluster["fabric"] = shape["fabric"]
     memory_gib = shape["sizing"].get("memory_gib")
     if memory_gib is not None:
@@ -2197,8 +2221,6 @@ def resolve(recipe: dict, name: str) -> dict:
                 f"--memory-swap={memory_gib}g" if arg.startswith("--memory-swap=") else arg
                 for arg in docker_args
             ]
-    if isinstance(shape.get("fabric"), dict) and shape["fabric"].get("transport") == "oneshot-pp2-ring4":
-        cluster["environment"].pop("NCCL_SWITCHLESS_BIDIRECTIONAL", None)
     if isinstance(shape.get("fabric"), dict) and shape["fabric"].get("transport") == "local":
         docker_args = cluster.get("container", {}).get("docker_run_args")
         if isinstance(docker_args, list):
@@ -2275,7 +2297,7 @@ def _refresh_derived_capture_args(
     streams_raw = _argument(args, "--max-num-seqs")
     if streams_raw is None or not str(streams_raw).isdigit():
         return
-    rows = int(streams_raw) * (1 + drafts)
+    rows = decode_rows(int(streams_raw), drafts, cluster.get("usual_drafts"))
     if "--max-cudagraph-capture-size" not in explicit_options:
         _set_serve_flag(args, "--max-cudagraph-capture-size", str(rows))
     if "--compilation-config" not in explicit_options and "--compilation-config" in args:
@@ -2443,6 +2465,8 @@ def overlay(arm: dict, base: dict) -> dict:
             _with_speculative(cluster, {"speculative": {"num_speculative_tokens": drafts_val}})
         if "serve_args" not in sets:
             refresh_capture_drafts = drafts_val
+    elif "usual_drafts" in sets and "serve_args" not in sets:
+        refresh_capture_drafts = _current_drafts(cluster.get("serve_args", []))
     if "sink" in sets and sets["sink"] is None:
         cluster.pop("sink", None)
     if "kv_offload" in sets and sets["kv_offload"] in (None, False):
@@ -2472,32 +2496,6 @@ def overlay(arm: dict, base: dict) -> dict:
         _with_generation_defaults(cluster)
     if "engram_on_disk" in sets:
         _with_engram_on_disk(cluster, cluster.pop("engram_on_disk"))
-    if "pipeline_parallel_size" in sets:
-        pp = int(cluster.pop("pipeline_parallel_size"))
-        nodes = int(sets.get("nodes") or _argument(cluster["serve_args"], "--nnodes") or 1)
-        if "nodes" in sets and "nodes" not in base:
-            cluster.pop("nodes", None)
-        if pp < 1 or nodes % pp != 0:
-            raise SystemExit(f"nodes ({nodes}) must be divisible by pipeline_parallel_size ({pp})")
-        tp = nodes // pp
-        args = list(cluster["serve_args"])
-        if "--tensor-parallel-size" in args:
-            args[args.index("--tensor-parallel-size") + 1] = str(tp)
-        if "--nnodes" in args:
-            args[args.index("--nnodes") + 1] = str(nodes)
-        if pp == 1 and "--pipeline-parallel-size" in args:
-            at = args.index("--pipeline-parallel-size")
-            del args[at : at + 2]
-        cluster["serve_args"] = args
-        _with_pipeline_parallel(cluster, pp, nodes)
-        if pp > 1 and "VLLM_LATE_ADMISSION_LAYER" not in sets.get("environment", {}):
-            cluster.get("environment", {}).pop("VLLM_LATE_ADMISSION_LAYER", None)
-        sched_set = sets.get("scheduler")
-        arm_sets_late = isinstance(sched_set, dict) and _is_int(sched_set.get("late_admission_layer"))
-        if pp > 1 and not arm_sets_late and isinstance(cluster.get("scheduler"), dict):
-            cluster["scheduler"].pop("late_admission_layer", None)
-        if "--speculative-config" in cluster["serve_args"]:
-            _with_speculative(cluster, {"speculative": {"draft_tensor_parallel_size": tp}})
     overlay_tau: object = _KEEP_TAU
     overlay_dq: object = _KEEP_DRAFT_QUANT
     if "speculative" in sets:
@@ -2547,9 +2545,6 @@ def overlay(arm: dict, base: dict) -> dict:
     if (cluster.get("fabric", {}).get("topology") == "switched"
             and base.get("fabric", {}).get("topology") != "switched"):
         _apply_switched_direct_env(cluster, sets.get("environment", {}), arm.get("unset", ()))
-    if cluster.get("fabric", {}).get("transport") == "oneshot-pp2-ring4":
-        if "NCCL_SWITCHLESS_BIDIRECTIONAL" not in sets.get("environment", {}):
-            cluster.get("environment", {}).pop("NCCL_SWITCHLESS_BIDIRECTIONAL", None)
     if cluster.get("fabric", {}).get("transport") == "nccl-socket":
         env = cluster.get("environment", {})
         for key in list(env):
@@ -2625,10 +2620,19 @@ def site_file(root: Path) -> dict:
                         f"{SITE_FILE}: set.ced.replay_window must be an integer >= {CED_REPLAY_WINDOW_MIN} "
                         f"(got {value!r})"
                     )
+            elif (section, key) == ("server", "api_key"):
+                # The message leaves the value out: it is a secret.
+                if not isinstance(value, str) or not re.fullmatch(r"[!-~]*", value):
+                    raise SystemExit(f"{SITE_FILE}: set.server.api_key must be a string of printable ASCII "
+                                     "characters without spaces, or empty to accept any key")
             elif not isinstance(value, str) or not value:
                 raise SystemExit(f"{SITE_FILE}: set.{section}.{key} must be a non-empty string")
             if section == "environment" and key == PROMPT_REPLAY_ENV:
                 problem = ced_replay_window_problem(value)
+                if problem:
+                    raise SystemExit(f"{SITE_FILE}: set.{problem}")
+            if section == "environment" and key == MEDIA_DECODE_BYTES_ENV:
+                problem = media_decode_bytes_problem(value)
                 if problem:
                     raise SystemExit(f"{SITE_FILE}: set.{problem}")
     if "ced" in settings and PROMPT_REPLAY_ENV in settings.get("environment", {}):
@@ -2644,8 +2648,15 @@ def site_shape(root: Path) -> str | None:
 
 
 def site_settings(root: Path) -> dict:
-    """The recipe values this site names for itself (``set`` of ``config/site.json``)."""
-    return site_file(root).get("set", {})
+    """The recipe values this site names for itself (``set`` of ``config/site.json``).
+    The API key is not one: a configuration is printed, hashed and recorded."""
+    return {section: values for section, values in site_file(root).get("set", {}).items() if section != "server"}
+
+
+def site_api_key(root: Path) -> str:
+    """The key clients must send (``set.server.api_key`` of ``config/site.json``), or ""
+    when the server accepts any key and none."""
+    return site_file(root).get("set", {}).get("server", {}).get("api_key", "")
 
 
 def with_site_settings(cluster: dict, settings: dict) -> dict:

@@ -25,47 +25,13 @@ from vllm.v1.worker.gpu.attn_utils import (
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import AdmittedDraftCounts
 from spark_ds41.cluster_features import (
     get_additional_config,
-    get_dead_rows_tau,
     get_expert_offload_config,
 )
 from spark_ds41.sampling.tilelang_inputs import DeadRows
+from spark_ds41.scheduler.draft_depth import short_block
+from spark_ds41.spec_decode.request_calibration import RequestCalibration
 
 logger = init_logger(__name__)
-# Dead rows: verification rows past the first draft whose survival (running
-# product of this step's confidences) falls below this threshold are marked
-# as padding, so routed MoE skips them, and the request commits at most one
-# token past its last live row. Decided on device, inside the draft combine,
-# from the current drafts' confidences; the batch shape is unchanged. 0 = off.
-_DEAD_ROWS_TAU = get_dead_rows_tau()
-_CONFIGURED_FROM_VLLM_CONFIG = False
-
-
-def configure_from_vllm_config(vllm_config: Any = None) -> float:
-    """Update module ``_DEAD_ROWS_TAU`` from ``vllm_config.additional_config``."""
-    global _DEAD_ROWS_TAU, _CONFIGURED_FROM_VLLM_CONFIG
-    add_cfg = get_additional_config(vllm_config)
-    if "dead_rows_tau" in add_cfg and add_cfg["dead_rows_tau"] is not None:
-        _DEAD_ROWS_TAU = float(add_cfg["dead_rows_tau"])
-        _CONFIGURED_FROM_VLLM_CONFIG = True
-    elif _CONFIGURED_FROM_VLLM_CONFIG:
-        _DEAD_ROWS_TAU = get_dead_rows_tau(vllm_config)
-        _CONFIGURED_FROM_VLLM_CONFIG = False
-    return _DEAD_ROWS_TAU
-
-
-def dead_rows_enabled(vllm_config: Any = None) -> bool:
-    """Whether an adaptive verification manager marks dead verification rows."""
-    from spark_ds41.lite import get_lite_config
-
-    tcfg = get_lite_config(vllm_config)
-    if tcfg.enabled and (tcfg.speculative.dead_rows_tau or 0.0) > 0.0:
-        return True
-    if vllm_config is not None:
-        return get_dead_rows_tau(vllm_config) > 0.0
-    add_cfg = get_additional_config()
-    if "dead_rows_tau" in add_cfg and add_cfg["dead_rows_tau"] is not None:
-        return float(add_cfg["dead_rows_tau"]) > 0.0
-    return _DEAD_ROWS_TAU > 0.0 or get_dead_rows_tau() > 0.0
 
 
 if TYPE_CHECKING:
@@ -80,35 +46,39 @@ if TYPE_CHECKING:
 # verifies a draft per request anyway (see ``get_num_tokens``).
 EXPLORE_AFTER_IDLE_STEPS = 32
 
-# Two-slope verification row-cost knee: once a step crosses one 16-row Tensor
-# Core MMA tile, additional verification rows share the already-launched expert
-# and dense weight tiles at a reduced marginal cost.
+# Row prices, as fractions of a step's fixed cost (``_step_cost``). A step's first 16
+# rows fill one Tensor Core tile; rows past it share the expert and dense weights
+# already read, so they cost less, and past WIDE_ROW_COST_KNEE less again.
 HIGH_ROW_COST_KNEE = 16
 HIGH_ROW_COST_SCALE = 0.55
-SINGLE_REQ_TILE_SPILL_SCALE = 2.0
-# For single-request (c1) DSpark verification, cold-L2 routed MoE touches ~5.5
-# distinct experts per live draft row (~+2.5-4.1 ms/row) without cross-request
-# coalescing; scale the calibrated c1 row cost accordingly while leaving
-# multi-request concurrency (c2..c16) and long copy-draft proposals untouched.
-SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 2.5
-WIDE_ROW_COST_KNEE = 32
 CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
+WIDE_ROW_COST_KNEE = 32
 CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
+# The share of a row's cost that comes in whole waves of one row per request.
+CALIBRATED_TILE_COST_SHARE = 0.30
+# At one stream a live draft row routes to experts no other request reads (about 5.5
+# more of them, 2.5-4.1 ms), so its price is a multiple of the shared one. The extra
+# fades with the requests that share experts and is gone at SMALL_BATCH_COALESCE_REQS.
+SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 2.5
 SMALL_BATCH_L2_ROW_COST_BONUS = 0.76
 SMALL_BATCH_COALESCE_REQS = 8
-CALIBRATED_TILE_COST_SHARE = 0.30
-CALIBRATED_STEP_TAU_CAP = 0.25
+# Without ``c1_concave``, what a one-stream row costs past the first tile.
+SINGLE_REQ_TILE_SPILL_SCALE = 2.0
+# One-stream steps weigh a draft against the average of about this many steps' tokens
+# per unit of cost (its reciprocal); several streams average within the step.
+ONE_STREAM_RATE_ALPHA = 0.05
+# The part of a row's price that a dead row saves: its routed experts. It still takes its
+# place in the dense layers, the attention and the all-reduces. Estimates run from 0.75 to
+# a little over 1 (experiments/2026-12-23-draft-controls-r2); this one loses least to that.
+DEAD_ROW_SAVING = 0.9
+# With several streams the cutoff stops at the highest value that has been measured.
+BATCH_CUTOFF_CAP = 0.25
+# The budget reads the previous step's confidences. A first draft's says little about
+# the next one's, so it is drawn this far towards the average first draft.
 CALIBRATED_STALE_FIRST_DRAFT_SHRINK = 0.25
-# Deterministic zero-timing Dinkelbach EMA for single-request (c1) DeadRows:
-# tracks expected tokens / expected cost from TP-broadcast stale confidences
-# anchored at the single-row routed-MoE marginal cost (C1_DINKELBACH_RC_SCALE *
-# row_cost), so tau_c1 = R_ema * rc_dk adapts smoothly (~0.16-0.18 on prose,
-# ~0.23-0.26 on code at row_cost=0.035) without over-pruning c1 drafts.
-C1_DINKELBACH_ALPHA = 0.05
-C1_DINKELBACH_RC_SCALE = 2.5
-C1_DINKELBACH_RC_CAP = 0.25
-C1_DINKELBACH_TAU_MAX = 0.38
-C1_DINKELBACH_TAU_FLOOR = 0.14
+CALIBRATED_STALE_FIRST_DRAFT_PRIOR = 0.60
+# A new request's confidences until its first real ones arrive.
+_CALIBRATED_INIT_PROBS: tuple[float, ...] = (0.68, 0.55, 0.50, 0.48, 0.46)
 _ONLINE_COST_DECAY = 0.97
 _ONLINE_COST_MIN_RC = 0.02
 _ONLINE_COST_MAX_RC = 0.50
@@ -203,8 +173,17 @@ class OnlineStepCostModel:
             return self.min_row_cost if s <= 0.0 else self.prior_row_cost
         rc = s / a
         return max(self.min_row_cost, min(self.max_row_cost, float(rc)))
-CALIBRATED_STALE_FIRST_DRAFT_PRIOR = 0.60
-_CALIBRATED_INIT_PROBS: tuple[float, ...] = (0.68, 0.55, 0.50, 0.48, 0.46)
+
+
+def _sloped(
+    rows: np.ndarray, slope: float, *bends: tuple[int, float]
+) -> np.ndarray:
+    """The cost of ``rows`` at ``slope`` each, and past each bend at its slope."""
+    cost = slope * rows
+    for start, bent_slope in bends:
+        cost = cost + (bent_slope - slope) * np.maximum(rows - start, 0)
+        slope = bent_slope
+    return cost
 
 
 def _wave_padded_rows(rows: np.ndarray, num_reqs: int) -> np.ndarray:
@@ -246,6 +225,19 @@ def preparation_tail_sizes(
 
 
 class AdaptiveVerificationManager:
+    # Row prices and options a shape's profile may set.
+    high_row_cost_scale = HIGH_ROW_COST_SCALE
+    single_req_calibrated_row_cost_scale = SINGLE_REQ_CALIBRATED_ROW_COST_SCALE
+    calibrated_high_row_cost_scale = CALIBRATED_HIGH_ROW_COST_SCALE
+    wide_row_cost_knee = WIDE_ROW_COST_KNEE
+    calibrated_wide_row_cost_scale = CALIBRATED_WIDE_ROW_COST_SCALE
+    c1_concave = False
+    lite_dead_rows_tau: float | None = None
+    _online_cost: OnlineStepCostModel | None = None
+    _calibration: RequestCalibration | None = None
+    # Tokens per unit of step cost, averaged over one-stream steps since a request joined.
+    _one_stream_rate: float | None = None
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -264,11 +256,8 @@ class AdaptiveVerificationManager:
         calibrated_wide_row_cost_scale: float = CALIBRATED_WIDE_ROW_COST_SCALE,
         c1_concave: bool = False,
         online_row_cost: bool = False,
-        utility_dead_rows: bool = False,
         max_cudagraph_tokens: int = 0,
         copy_admitted_drafts_to_host: bool = False,
-        pp_size: int = 1,
-        dead_rows_tau: float | None = None,
         lite_dead_rows_tau: float | None = None,
     ):
         self.req_states = req_states
@@ -287,9 +276,6 @@ class AdaptiveVerificationManager:
         # cost: a recipe constant, so the budget is a rule of the inputs, the same
         # on every build and boot, with nothing timed.
         self.row_cost = row_cost
-        self.high_row_cost_knee = HIGH_ROW_COST_KNEE
-        self.high_row_cost_scale = HIGH_ROW_COST_SCALE
-        self.single_req_tile_spill_scale = SINGLE_REQ_TILE_SPILL_SCALE
         self.tp_invariant_confidence = tp_invariant_confidence
         self.calibrated_confidence = calibrated_confidence
         self.planned_confidences = bool(planned_confidences)
@@ -300,36 +286,24 @@ class AdaptiveVerificationManager:
         self.wide_row_cost_knee = int(wide_row_cost_knee)
         self.calibrated_wide_row_cost_scale = float(calibrated_wide_row_cost_scale)
         self.c1_concave = bool(c1_concave)
-        self._online_cost: OnlineStepCostModel | None = (
-            OnlineStepCostModel(row_cost) if online_row_cost and row_cost > 0.0 else None
-        )
-        self.utility_dead_rows = bool(utility_dead_rows)
-        self._pending_c1_obs: tuple[int, int, int, float, bool] | None = None
+        if online_row_cost and row_cost > 0.0:
+            self._online_cost = OnlineStepCostModel(row_cost)
+        self._pending_c1_obs: tuple[int, int, int, float] | None = None
         self.max_cudagraph_tokens = int(max_cudagraph_tokens)
-        self.pp_size = int(pp_size)
-        self.dead_rows_tau = float(
-            _DEAD_ROWS_TAU if dead_rows_tau is None else dead_rows_tau
-        )
         self.lite_dead_rows_tau = (
             None if lite_dead_rows_tau is None else float(lite_dead_rows_tau)
         )
         self._lite_req_ids: set[str] | None = None
         self._has_admitted_drafts = False
-        self._step_dead_rows_tau: float | None = None
-        self._step_dead_rows_rc: float | None = None
-        self._c1_dinkelbach_rate: float | None = None
-        self._draft_depth_provider: Callable[[np.ndarray], np.ndarray] | None = None
+        self._step_cutoff: float | None = None
         self._batch_max_query_len: int | None = None
         self._dead_row_cut = torch.empty(
             req_states.max_num_reqs, dtype=torch.int32, device=device
         )
-        if self.dead_rows_tau > 0:
-            logger.info(
-                "DSpark dead verification rows below survival %.3g", self.dead_rows_tau
-            )
         self.query_start_loc = query_start_loc
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
         max_num_reqs = req_states.max_num_reqs
+        self._calibration = RequestCalibration(max_num_reqs)
         # Current per-slot confidences, and with copy drafts (planned_confidences)
         # the confidences a later step's budget reads: a copy's are those of the
         # proposal after the current one, whose rows the scheduler lays out from
@@ -395,7 +369,6 @@ class AdaptiveVerificationManager:
         self._stale_idx = 0
         self._last_write_idx: int | None = None
         self._pending_sync_idx: int | None = None
-        self._pp_calibrated_override: bool | None = None
         init_stale = self._initial_stale_values()
         for slot in self._stale_confidences:
             slot.np[:] = init_stale
@@ -415,10 +388,6 @@ class AdaptiveVerificationManager:
     def _ensure_stale_synced(self) -> None:
         """Complete any deferred D2H copy for ``self._stale_idx`` before CPU
         budgeting reads it."""
-        if getattr(self, "_pp_async_copy_pending", False):
-            with gpu_sync_allowed():
-                self._copy_events[self._stale_idx].synchronize()
-            self._pp_async_copy_pending = False
         sync_idx = getattr(self, "_pending_sync_idx", None)
         if sync_idx is None:
             return
@@ -462,6 +431,10 @@ class AdaptiveVerificationManager:
                 self._stale_confidences[slot_i].np[req_idx] = init_val
         self._pending_resets.append(req_idx)
         self._new_rows.append(req_idx)
+        # Ranks warm up differently and must cut alike.
+        self._one_stream_rate = None
+        if self._calibration is not None:
+            self._calibration.reset(req_idx)
 
     def apply_staged_writes(self) -> None:
         """Set the new requests' confidences to 1 in one launch."""
@@ -496,9 +469,12 @@ class AdaptiveVerificationManager:
         trims a budget."""
         device = self._confidence_probs.device
         num_draft_steps = getattr(self, "num_draft_steps", self.num_speculative_steps)
+        trained_steps = short_block(num_draft_steps)
         probs = torch.ones_like(self._confidence_probs)
         max_reqs = probs.shape[0]
-        for steps in dict.fromkeys((num_draft_steps, self.num_speculative_steps)):
+        for steps in dict.fromkeys(
+            (trained_steps, num_draft_steps, self.num_speculative_steps)
+        ):
             step_probs = probs[:, :steps]
             for num_reqs, draft_budget in ((1, 1), (max_reqs, max_reqs * steps - 1)):
                 if not 0 < draft_budget < num_reqs * steps:
@@ -514,6 +490,20 @@ class AdaptiveVerificationManager:
                     step_probs, idx_mapping, capacities, draft_budget, steps
                 )
         torch.cuda.synchronize(device)
+
+    def correct_confidences(self, probs: torch.Tensor, slots: np.ndarray) -> None:
+        """Shift the drafter's new confidences, one row a request, by what each
+        request's drafts have shown (``RequestCalibration``), in place. Everything that
+        reads confidences comes after: copied drafts, the budget and the cutoff."""
+        calibration = self._calibration
+        if calibration is None or not calibration.shift[slots].any():
+            return
+        ends = np.ones((2, len(slots), 1), dtype=np.float32)
+        ends[0, :, 0] = np.exp(-calibration.shift[slots])
+        inverse, one = async_tensor_h2d(ends, dtype=torch.float32, device=probs.device)
+        # p / (p + (1 - p) / odds), which scales p / (1 - p) by the odds. A draft that was
+        # not made stays at 0, a certain one at 1.
+        probs.div_(torch.lerp(inverse, one, probs))
 
     def record_confidences(
         self,
@@ -608,317 +598,115 @@ class AdaptiveVerificationManager:
             )
         else:
             copy_rows = total_rows
-        if write_cpu is not None:
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
+        # The next step can scatter into _planned_probs before the side
+        # stream finishes reading it. Freeze this slot on the producer stream.
+        write_slot.gpu[:copy_rows].copy_(self._planned_probs[:copy_rows])
+        self._copy_stream.wait_stream(current_stream)
+        with stream(self._copy_stream, current_stream):
+            if write_cpu is not None:
                 write_cpu[:copy_rows].copy_(
-                    self._planned_probs[:copy_rows], non_blocking=True
+                    write_slot.gpu[:copy_rows], non_blocking=True
                 )
-                self._copy_events[write_idx].record()
-        else:
-            write_slot.gpu[:copy_rows].copy_(self._planned_probs[:copy_rows])
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
+            else:
                 write_slot.copy_to_cpu()
-                self._copy_events[write_idx].record()
+            self._copy_events[write_idx].record()
         in_flight[write_idx] = True
         self._last_write_idx = write_idx
 
-    def prepare_pp_confidences(
-        self,
-        confidence_probs: torch.Tensor,
-        input_batch: "InputBatch",
-        planned: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, bool]:
-        """Prepare TP-agreed per-batch confidence slice for lockstep PP broadcast."""
-        planes = self._confidence_buffer.shape[0]
-        assert (planned is not None) == (planes > 1)
-        if planes > 1:
-            assert planned is not None
-            slice_buf = torch.stack(
-                (confidence_probs.to(torch.float32), planned.to(torch.float32)), dim=0
-            ).contiguous()
-        else:
-            slice_buf = confidence_probs.to(torch.float32).unsqueeze(0).contiguous()
-        if getattr(input_batch, "has_prefill", False):
-            incomplete_prefill_np = (
-                input_batch.num_computed_prefill_tokens_np
-                + input_batch.num_scheduled_tokens
-                < input_batch.prefill_len_np
-            )
-            if incomplete_prefill_np.any():
-                mid_idx = async_tensor_h2d(
-                    np.flatnonzero(incomplete_prefill_np),
-                    dtype=torch.int64,
-                    device=slice_buf.device,
-                )
-                slice_buf[:, mid_idx, :] = 1.0
-        tp_group = get_tp_group()
-        if tp_group.world_size > 1 and not (
-            getattr(self, "tp_invariant_confidence", False)
-            and getattr(
-                getattr(tp_group, "device_communicator", None),
-                "rank_order_reduce_scatter",
-                False,
-            )
-        ):
-            tp_group.broadcast(slice_buf, src=0)
-        calibrated = getattr(self, "calibrated_confidence", False)
-        is_cal = bool(calibrated()) if callable(calibrated) else bool(calibrated)
-        return slice_buf, is_cal
-
-    def apply_pp_confidences(
-        self,
-        idx_mapping: torch.Tensor,
-        idx_mapping_np: np.ndarray,
-        conf_slice: torch.Tensor,
-        is_calibrated_tensor: torch.Tensor,
-    ) -> None:
-        """Apply broadcasted PP confidences identically on every PP stage."""
-        if idx_mapping.is_cuda:
-            tilelang_inputs.scatter_rows(
-                idx_mapping, conf_slice[0], self._confidence_probs
-            )
-            if self._confidence_buffer.shape[0] > 1:
-                tilelang_inputs.scatter_rows(
-                    idx_mapping, conf_slice[-1], self._planned_probs
-                )
-        else:
-            idx_long = idx_mapping.long()
-            self._confidence_probs.index_copy_(0, idx_long, conf_slice[0])
-            if self._confidence_buffer.shape[0] > 1:
-                self._planned_probs.index_copy_(0, idx_long, conf_slice[-1])
-        if getattr(self, "_pp_calibrated_override", None) is None:
-            with gpu_sync_allowed():
-                self._pp_calibrated_override = bool(int(is_calibrated_tensor.item()))
-        if idx_mapping.is_cuda and getattr(self, "_copy_stream", None) is not None:
-            write_idx = 1 - self._stale_idx
-            current_stream = torch.cuda.current_stream(self.req_states.device)
-            self._copy_stream.wait_stream(current_stream)
-            with torch.cuda.stream(self._copy_stream):
-                self._stale_confidences[write_idx].cpu.copy_(
-                    self._planned_probs, non_blocking=True
-                )
-                self._copy_events[write_idx].record(self._copy_stream)
-            self._stale_idx = write_idx
-            self._pp_async_copy_pending = True
-        else:
-            with gpu_sync_allowed():
-                planned_np = conf_slice[-1].detach().cpu().numpy()
-            self._stale_confidences[self._stale_idx].np[idx_mapping_np] = planned_np
-
     def _is_calibrated(self) -> bool:
-        override = getattr(self, "_pp_calibrated_override", None)
-        if override is not None:
-            return override
         calibrated = getattr(self, "calibrated_confidence", False)
         if callable(calibrated):
             return bool(calibrated())
         return bool(calibrated)
 
     def _calibrated_row_cost(self, *, num_reqs: int = 1) -> float:
+        """The price of one of the step's first rows with ``num_reqs`` requests."""
         if not (self.row_cost > 0.0 and self._is_calibrated()):
             return self.row_cost
-        online = getattr(self, "_online_cost", None)
-        if online is not None:
-            return online.row_cost(max(1, int(num_reqs)))
+        if self._online_cost is not None:
+            return self._online_cost.row_cost(max(1, int(num_reqs)))
         if num_reqs <= 1:
-            c1_scale = float(
-                getattr(
-                    self,
-                    "single_req_calibrated_row_cost_scale",
-                    SINGLE_REQ_CALIBRATED_ROW_COST_SCALE,
-                )
-            )
-            return self.row_cost * c1_scale
-        l2_bonus = float(
-            getattr(
-                self,
-                "small_batch_l2_row_cost_bonus",
-                SMALL_BATCH_L2_ROW_COST_BONUS,
-            )
-        )
-        req_scale = (
-            1.0 + l2_bonus / float(num_reqs)
-            if num_reqs < SMALL_BATCH_COALESCE_REQS
-            else 1.0
-        )
-        return self.row_cost * req_scale
-
-    def _c1_calibrated_row_cost(self, *, num_reqs: int = 1, max_rows: int = 0) -> float:
-        del max_rows
-        return self._calibrated_row_cost(num_reqs=num_reqs)
+            return self.row_cost * self.single_req_calibrated_row_cost_scale
+        if num_reqs < SMALL_BATCH_COALESCE_REQS:
+            return self.row_cost * (1.0 + SMALL_BATCH_L2_ROW_COST_BONUS / num_reqs)
+        return self.row_cost
 
     def _step_cost(
-        self, rows: np.ndarray, *, num_sampling_requests: int = 1
+        self,
+        rows: np.ndarray,
+        *,
+        num_sampling_requests: int = 1,
+        whole_waves: bool = True,
     ) -> np.ndarray:
-        """Relative verification step cost with Tensor Core MMA and MoE knees.
+        """The cost of a step of ``rows`` verification rows, its fixed cost being 1.
 
-        With calibrated confidences, prices each base-block / post-knee region
-        continuously without discontinuities across batch sizes or TP ranks.
+        A rule of the recipe's prices and the batch, so every TP rank computes the
+        same. ``whole_waves`` rounds part of it up to one row per request.
         """
-        knee = getattr(self, "high_row_cost_knee", HIGH_ROW_COST_KNEE)
-        if self._is_calibrated() and self.row_cost > 0.0:
-            if num_sampling_requests <= 1:
-                base_block = int(
-                    getattr(self, "num_bonus_tokens", 1)
-                    + getattr(
-                        self,
-                        "num_draft_steps",
-                        getattr(self, "num_speculative_steps", 5),
-                    )
-                )
-                c1_rc = self._calibrated_row_cost(num_reqs=1)
-                spill = float(
-                    getattr(
-                        self,
-                        "single_req_tile_spill_scale",
-                        SINGLE_REQ_TILE_SPILL_SCALE,
-                    )
-                )
-                r1 = np.minimum(rows, base_block)
-                if knee > base_block:
-                    if getattr(self, "c1_concave", False):
-                        hi_scale = float(
-                            getattr(
-                                self,
-                                "calibrated_high_row_cost_scale",
-                                CALIBRATED_HIGH_ROW_COST_SCALE,
-                            )
-                        )
-                        wide_knee = int(
-                            getattr(self, "wide_row_cost_knee", WIDE_ROW_COST_KNEE)
-                        )
-                        wide_scale = float(
-                            getattr(
-                                self,
-                                "calibrated_wide_row_cost_scale",
-                                CALIBRATED_WIDE_ROW_COST_SCALE,
-                            )
-                        )
-                        r2 = np.maximum(np.minimum(rows, knee) - base_block, 0)
-                        if wide_knee > knee:
-                            r3 = np.maximum(np.minimum(rows, wide_knee) - knee, 0)
-                            r4 = np.maximum(rows - wide_knee, 0)
-                            return (
-                                1.0
-                                + c1_rc * r1
-                                + self.row_cost * r2
-                                + (self.row_cost * hi_scale) * r3
-                                + (self.row_cost * wide_scale) * r4
-                            )
-                        r3 = np.maximum(rows - knee, 0)
-                        return (
-                            1.0
-                            + c1_rc * r1
-                            + self.row_cost * r2
-                            + (self.row_cost * hi_scale) * r3
-                        )
-                    r2 = np.maximum(np.minimum(rows, knee) - base_block, 0)
-                    r3 = np.maximum(rows - knee, 0)
-                    return 1.0 + c1_rc * r1 + self.row_cost * r2 + (c1_rc * spill) * r3
-                return (
-                    1.0
-                    + c1_rc * r1
-                    + (c1_rc * spill) * np.maximum(rows - base_block, 0)
-                )
-            eff_rc = self._calibrated_row_cost(num_reqs=num_sampling_requests)
-            custom_hi = getattr(self, "high_row_cost_scale", HIGH_ROW_COST_SCALE)
-            if custom_hi != HIGH_ROW_COST_SCALE:
-                hi_scale = float(custom_hi)
-            else:
-                hi_scale = float(
-                    getattr(
-                        self,
-                        "calibrated_high_row_cost_scale",
-                        CALIBRATED_HIGH_ROW_COST_SCALE,
-                    )
-                )
-            wide_knee = int(getattr(self, "wide_row_cost_knee", WIDE_ROW_COST_KNEE))
-            wide_scale = float(
-                getattr(
-                    self,
-                    "calibrated_wide_row_cost_scale",
-                    CALIBRATED_WIDE_ROW_COST_SCALE,
-                )
+        rows = np.asarray(rows, dtype=np.float64)
+        knee = HIGH_ROW_COST_KNEE
+        one_stream = num_sampling_requests <= 1
+        if not (self._is_calibrated() and self.row_cost > 0.0):
+            scale = SINGLE_REQ_TILE_SPILL_SCALE if one_stream else self.high_row_cost_scale
+            return 1.0 + self.row_cost * _sloped(rows, 1.0, (knee, scale))
+
+        price = self._calibrated_row_cost(num_reqs=num_sampling_requests)
+        shared_bends = [(knee, self.calibrated_high_row_cost_scale)]
+        if self.wide_row_cost_knee > knee:
+            shared_bends.append(
+                (self.wide_row_cost_knee, self.calibrated_wide_row_cost_scale)
             )
-            tile_share = float(
-                getattr(self, "calibrated_tile_cost_share", CALIBRATED_TILE_COST_SHARE)
+        if one_stream:
+            base_block = self.num_bonus_tokens + getattr(
+                self, "num_draft_steps", self.num_speculative_steps
             )
-            if knee > 0:
-
-                def _piecewise(x: np.ndarray) -> np.ndarray:
-                    r1 = np.minimum(x, knee)
-                    if wide_knee > knee:
-                        r2 = np.maximum(np.minimum(x, wide_knee) - knee, 0)
-                        r3 = np.maximum(x - wide_knee, 0)
-                        return r1 + hi_scale * r2 + wide_scale * r3
-                    return r1 + hi_scale * np.maximum(x - knee, 0)
-
-                rows_f64 = np.asarray(rows, dtype=np.float64)
-                effective_rows = (1.0 - tile_share) * _piecewise(rows_f64)
-                if tile_share > 0.0:
-                    effective_rows = effective_rows + tile_share * _piecewise(
-                        _wave_padded_rows(rows, int(num_sampling_requests))
-                    )
-            else:
-                effective_rows = rows
-            return 1.0 + eff_rc * effective_rows
-
-        if num_sampling_requests <= 1:
-            scale = getattr(
-                self,
-                "single_req_tile_spill_scale",
-                SINGLE_REQ_TILE_SPILL_SCALE,
+            spill = price * SINGLE_REQ_TILE_SPILL_SCALE
+            if knee <= base_block:
+                return 1.0 + _sloped(rows, price, (base_block, spill))
+            # Only a copy's rows go past the drafter's own block.
+            tail = (
+                [(start, self.row_cost * scale) for start, scale in shared_bends]
+                if self.c1_concave
+                else [(knee, spill)]
             )
-        else:
-            scale = getattr(self, "high_row_cost_scale", HIGH_ROW_COST_SCALE)
-        if knee > 0 and scale != 1.0:
-            effective_rows = np.minimum(rows, knee) + scale * np.maximum(
-                rows - knee, 0
+            return 1.0 + _sloped(rows, price, (base_block, self.row_cost), *tail)
+        cost = _sloped(rows, 1.0, *shared_bends)
+        if whole_waves:
+            waves = _wave_padded_rows(rows, int(num_sampling_requests))
+            cost += CALIBRATED_TILE_COST_SHARE * (
+                _sloped(waves, 1.0, *shared_bends) - cost
             )
-        else:
-            effective_rows = rows
-        return 1.0 + self.row_cost * effective_rows
+        return 1.0 + price * cost
 
-    def effective_dead_rows_tau(self, num_reqs: int = 1) -> float:
-        """Survival threshold for dead-row pruning on host and device."""
-        tau = float(getattr(self, "dead_rows_tau", 0.0))
-        if tau <= 0.0:
-            return 0.0
-        if self._is_calibrated() and self.row_cost > 0.0:
-            eff_row_cost = self._calibrated_row_cost(num_reqs=num_reqs)
-            return min(tau, 2.0 * eff_row_cost / (1.0 + 3.0 * eff_row_cost))
-        return tau
+    def _break_even_cutoff(
+        self, tokens_per_cost: float, rows: int, *, num_requests: int, one_stream: bool
+    ) -> float:
+        """The survival at which the step's last live row just pays for itself.
 
-    def _c1_dinkelbach_tau(self, stale_row: np.ndarray, base_tau: float) -> float:
-        """Deterministic TP-invariant Dinkelbach survival cut for c1 DSpark steps.
+        A row is worth its draft's survival in tokens and costs its price, and time
+        spent on it could instead go to more steps, which return ``tokens_per_cost``.
+        So it pays while ``survival >= tokens_per_cost * price``. A dead row keeps its
+        place in the graph, so the price leaves out the rounding to whole waves and what
+        the other layers cost. A price fitted while serving is a live row's already.
 
-        Computes tau = R_ema * rc_dk using only TP-broadcast stale confidences
-        (zero wall-clock timing, bitwise identical on every TP rank). Adapts
-        automatically across workloads (~0.22 on prose, ~0.32 on code) while
-        staying strictly within [tau_floor, C1_DINKELBACH_TAU_MAX].
+        One stream averages the rate over recent steps: cutting each step by its own
+        ratio keeps too much of a weak step and too little of a strong one.
         """
-        eff_rc = self._calibrated_row_cost(num_reqs=1)
-        rc_dk = min(
-            C1_DINKELBACH_RC_CAP,
-            max(eff_rc, C1_DINKELBACH_RC_SCALE * float(self.row_cost)),
+        if one_stream:
+            rate = self._one_stream_rate
+            if rate is None:
+                rate = tokens_per_cost
+            rate += ONE_STREAM_RATE_ALPHA * (tokens_per_cost - rate)
+            self._one_stream_rate = tokens_per_cost = rate
+        fewer, last = self._step_cost(
+            np.array([rows - 1, rows]),
+            num_sampling_requests=num_requests,
+            whole_waves=False,
         )
-        rate = getattr(self, "_c1_dinkelbach_rate", None)
-        if rate is None:
-            rate = 2.0 / (1.0 + 3.0 * rc_dk)
-        tau_floor = min(base_tau, C1_DINKELBACH_TAU_FLOOR)
-        tau_now = min(C1_DINKELBACH_TAU_MAX, max(tau_floor, rate * rc_dk))
-        if stale_row.size > 0:
-            surv = np.cumprod(stale_row.astype(np.float64, copy=False))
-            live = int(np.count_nonzero(surv >= tau_now))
-            exp_k = 1.0 + float(surv[:live].sum())
-            exp_c = 1.0 + rc_dk * (live + 1.0)
-            rate = (1.0 - C1_DINKELBACH_ALPHA) * rate + C1_DINKELBACH_ALPHA * (
-                exp_k / exp_c
-            )
-            self._c1_dinkelbach_rate = float(rate)
-        return float(tau_now)
+        cutoff = tokens_per_cost * float(last - fewer)
+        if self._online_cost is None:
+            cutoff *= DEAD_ROW_SAVING
+        return cutoff if one_stream else min(cutoff, BATCH_CUTOFF_CAP)
 
     def get_num_tokens(
         self,
@@ -929,10 +717,11 @@ class AdaptiveVerificationManager:
 
         The budget maximises expected tokens per unit of step cost: the step's
         sampling requests plus the survival probabilities of the admitted draft
-        slots (best first), over ``1 + row_cost * rows``, where ``rows`` counts
-        the step's non-draft rows and admitted draft rows; within the one-chunk
-        logits limit. Stashes it in ``_batch_budget`` for the compaction and
-        reallocation that follow in the same step.
+        slots (best first), over ``_step_cost`` of the step's non-draft rows and
+        admitted draft rows; within the one-chunk logits limit. Stashes it in
+        ``_batch_budget`` for the compaction and reallocation that follow in the
+        same step, and in ``_step_cutoff`` the survival below which the device
+        then marks a draft's row dead (``dead_row_args``).
         """
         req_ids = list(num_tokens_per_req)
         num_reqs = len(req_ids)
@@ -953,32 +742,17 @@ class AdaptiveVerificationManager:
         # The scheduler's drafts, not a rank's own view of the latest proposal:
         # the budget reads only what every rank holds alike (these and the
         # confidence snapshot), so every rank lays out the same step (#852).
-        # When dynamic DSpark draft depth (5 <-> 7) is active, every TP rank
-        # proposed the exact same depth on the previous step, so capping
-        # DSpark requests to that TP-identical depth avoids running wider
-        # target graphs on base-depth (5-draft) steps.
-        eligible_drafts = scheduled_drafts
         num_draft_steps = getattr(self, "num_draft_steps", self.num_speculative_steps)
-        depth_provider = getattr(self, "_draft_depth_provider", None)
-        if callable(depth_provider) and num_reqs > 0:
-            slot_depths = np.asarray(depth_provider(slots), dtype=np.int32)
-            if slot_depths.shape == (num_reqs,):
-                dspark_sched = (scheduled_drafts > 0) & (
-                    scheduled_drafts <= num_draft_steps
-                )
-                if np.any(dspark_sched):
-                    eligible_drafts = scheduled_drafts.copy()
-                    eligible_drafts[dspark_sched] = np.minimum(
-                        scheduled_drafts[dspark_sched],
-                        np.maximum(slot_depths[dspark_sched], 0),
-                    )
-        step_steps = (
-            num_draft_steps
-            if int(eligible_drafts.max(initial=0)) <= num_draft_steps
-            else self.num_speculative_steps
-        )
+        trained_steps = short_block(num_draft_steps)
+        max_scheduled_drafts = int(scheduled_drafts.max(initial=0))
+        if max_scheduled_drafts <= trained_steps:
+            step_steps = trained_steps
+        elif max_scheduled_drafts <= num_draft_steps:
+            step_steps = num_draft_steps
+        else:
+            step_steps = self.num_speculative_steps
         max_draft_budget = min(
-            int(eligible_drafts.sum()),
+            int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
         max_cg = int(getattr(self, "max_cudagraph_tokens", 0))
@@ -995,7 +769,7 @@ class AdaptiveVerificationManager:
             max_draft_budget = min(max_draft_budget, max_cg - non_draft_total)
         num_drafts_per_req = {
             req_id: int(num_drafts)
-            for req_id, num_drafts in zip(req_ids, eligible_drafts, strict=True)
+            for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
         }
         num_non_draft_tokens_per_req = {
             req_id: int(num_tokens)
@@ -1005,160 +779,97 @@ class AdaptiveVerificationManager:
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
             >= self.req_states.prefill_len.np[slots]
         )
-        verifying_mask = eligible_drafts > 0
+        verifying_mask = scheduled_drafts > 0
         num_verification_reqs = int(np.count_nonzero(verifying_mask))
-        eff_reqs = num_verification_reqs if num_verification_reqs > 0 else num_reqs
-        if getattr(self, "pp_size", 1) > 1:
-            eff_reqs = max(eff_reqs, len(self.req_states.req_id_to_index))
-        tau = self.effective_dead_rows_tau(num_reqs=eff_reqs)
         lite_ids = getattr(self, "_lite_req_ids", None)
-        raw_lite_tau = getattr(self, "lite_dead_rows_tau", None)
-        lite_tau = float(raw_lite_tau) if raw_lite_tau is not None else 0.0
+        lite_tau = float(self.lite_dead_rows_tau or 0.0)
         req_is_lite = (
             np.array([rid in lite_ids for rid in req_ids], dtype=bool)
-            if (lite_ids and lite_tau > tau)
+            if (lite_ids and lite_tau > 0.0)
             else None
         )
-        all_verifying_lite = bool(
-            req_is_lite is not None
-            and num_verification_reqs > 0
-            and np.all(req_is_lite[verifying_mask])
-        )
-        step_base_tau = max(tau, lite_tau) if all_verifying_lite else tau
         idle = getattr(self, "_steps_without_drafts", 0)
-        dspark_verifying = verifying_mask & (eligible_drafts <= num_draft_steps)
+        dspark_verifying = verifying_mask & (scheduled_drafts <= num_draft_steps)
         self._ensure_stale_synced()
         stale_confidences = self._stale_confidences[self._stale_idx].np[
             slots, :step_steps
         ]
-        if (
-            num_reqs == 1
-            and self._is_calibrated()
-            and step_base_tau > 0.0
-            and int(eligible_drafts.max(initial=0)) <= num_draft_steps
+        calibrated = self._is_calibrated() and self.row_cost > 0.0
+        calibration = self._calibration if calibrated else None
+        if calibration is not None:
+            computed_tokens = self.req_states.num_computed_tokens_np[slots]
+            calibration.observe(
+                slots,
+                computed_tokens,
+                scheduled_tokens,
+                dspark_verifying
+                & (num_non_draft_tokens == self.num_bonus_tokens)
+                & (computed_tokens >= self.req_states.prefill_len.np[slots]),
+                stale_confidences[:, :num_draft_steps],
+            )
+        # One stream's drafts fit the tile its step fills anyway. Admit them all and
+        # leave the cut to the device, which has this step's confidences: cutting here
+        # as well, on the previous step's, would count a weak position twice.
+        one_stream = (
+            calibrated
+            and num_reqs == 1
+            and int(scheduled_drafts.max(initial=0)) <= num_draft_steps
             and int(num_sampling_requests) > 0
-        ):
-            # All <=num_draft_steps DSpark slots fit in the single 16-row Tensor Core tile;
-            # let device DeadRows prune on current-step confidences rather than
-            # intersecting against 1-step-stale host confidences (p_k^2).
-            draft_budget = max_draft_budget
-            if (
-                getattr(self, "utility_dead_rows", False)
-                and self.row_cost > 0.0
-                and not all_verifying_lite
-            ):
-                self._step_dead_rows_rc = float(self._calibrated_row_cost(num_reqs=1))
-                self._step_dead_rows_tau = None
-            else:
-                self._step_dead_rows_rc = None
-                self._step_dead_rows_tau = step_base_tau
+        )
+        stale_f64 = stale_confidences.astype(np.float64, copy=True)
+        if calibrated and not one_stream and stale_f64.shape[1] > 0 and idle < 2:
+            dspark_mask = scheduled_drafts <= num_draft_steps
+            stale_f64[dspark_mask, 0] += CALIBRATED_STALE_FIRST_DRAFT_SHRINK * (
+                CALIBRATED_STALE_FIRST_DRAFT_PRIOR - stale_f64[dspark_mask, 0]
+            )
+        survival_probability = np.cumprod(stale_f64, axis=1)
+        valid = np.arange(step_steps)[None, :] < scheduled_drafts[:, None]
+        if req_is_lite is not None:
+            valid &= ~req_is_lite[:, None] | (survival_probability >= lite_tau)
+        scores = np.sort(survival_probability[valid])[::-1]
+        scores = scores[:max_draft_budget]
+        if 0 < num_verification_reqs < num_reqs:
+            # Isolate decode-draft utility from sunk concurrent prefill rows.
+            cost_reqs = num_verification_reqs
+            base_tokens = num_verification_reqs * self.num_bonus_tokens
+            base_rows = int(num_non_draft_tokens[verifying_mask].sum())
         else:
-            self._step_dead_rows_rc = None
-            stale_f64 = stale_confidences.astype(np.float64, copy=True)
-            if self._is_calibrated() and stale_f64.shape[1] > 0 and idle < 2:
-                dspark_mask = eligible_drafts <= num_draft_steps
-                shrink0 = float(
-                    getattr(
-                        self,
-                        "calibrated_stale_first_draft_shrink",
-                        CALIBRATED_STALE_FIRST_DRAFT_SHRINK,
-                    )
+            cost_reqs = base_tokens = int(num_sampling_requests)
+            base_rows = int(num_non_draft_tokens.sum())
+        expected_tokens = base_tokens + np.concatenate(([0.0], np.cumsum(scores)))
+        rows = base_rows + np.arange(len(scores) + 1)
+        utilities = expected_tokens / self._step_cost(
+            rows, num_sampling_requests=cost_reqs
+        )
+        best = int(np.argmax(utilities))
+        draft_budget = max_draft_budget if one_stream else best
+        cutoff = 0.0
+        if num_verification_reqs > 0:
+            if calibrated:
+                cutoff = self._break_even_cutoff(
+                    float(utilities[best]),
+                    int(rows[best]),
+                    num_requests=cost_reqs,
+                    one_stream=one_stream,
                 )
-                prior0 = float(
-                    getattr(
-                        self,
-                        "calibrated_stale_first_draft_prior",
-                        CALIBRATED_STALE_FIRST_DRAFT_PRIOR,
-                    )
-                )
-                if shrink0 > 0.0 and np.any(dspark_mask):
-                    stale_f64[dspark_mask, 0] = (
-                        1.0 - shrink0
-                    ) * stale_f64[dspark_mask, 0] + shrink0 * prior0
-            survival_probability = np.cumprod(stale_f64, axis=1)
-            steps = np.arange(step_steps)
-            valid = steps[None, :] < eligible_drafts[:, None]
-            if req_is_lite is not None:
-                per_req_tau = np.where(req_is_lite, max(tau, lite_tau), tau)
-                valid &= survival_probability >= per_req_tau[:, None]
-            elif tau > 0:
-                # Never admit draft slots on the host that the device dead-row
-                # threshold will immediately mask as padding.
-                valid &= survival_probability >= tau
-            scores = np.sort(survival_probability[valid])[::-1]
-            scores = scores[:max_draft_budget]
-            if 0 < num_verification_reqs < num_reqs:
-                # Isolate decode-draft utility from sunk concurrent prefill rows.
-                base_tokens = num_verification_reqs * self.num_bonus_tokens
-                expected_tokens = np.concatenate(
-                    ([base_tokens], base_tokens + np.cumsum(scores))
-                )
-                rows = int(num_non_draft_tokens[verifying_mask].sum()) + np.arange(
-                    len(scores) + 1
-                )
-                costs = self._step_cost(
-                    rows, num_sampling_requests=num_verification_reqs
-                )
-            else:
-                expected_tokens = np.concatenate(
-                    ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
-                )
-                rows = int(num_non_draft_tokens.sum()) + np.arange(len(scores) + 1)
-                costs = self._step_cost(
-                    rows, num_sampling_requests=int(num_sampling_requests)
-                )
-            utilities = expected_tokens / costs
-            draft_budget = int(np.argmax(utilities))
-            if (
-                0 < num_verification_reqs < num_reqs
-                and self._is_calibrated()
-                and step_base_tau > 0.0
-                and draft_budget > 0
-                and len(scores) > 0
-            ):
-                k_ref = min(draft_budget, len(scores) - 1)
-                marginal_s = float(
-                    expected_tokens[k_ref]
-                    * (costs[k_ref + 1] - costs[k_ref])
-                    / costs[k_ref]
-                )
-                step_cap = float(
-                    getattr(self, "calibrated_step_tau_cap", CALIBRATED_STEP_TAU_CAP)
-                )
-                self._step_dead_rows_tau = max(
-                    step_base_tau, min(step_cap, marginal_s)
-                )
-            else:
-                self._step_dead_rows_tau = step_base_tau
+            if req_is_lite is not None and np.all(req_is_lite[verifying_mask]):
+                # The device has one cutoff a step: lite's own needs a lite-only step.
+                cutoff = max(cutoff, lite_tau)
+        self._step_cutoff = cutoff
         # The confidences come from an estimator that learns only from admitted
         # live drafts, so a long run of empty budgets -- or of device DeadRows
         # pruning every DSpark draft to 0 -- would leave it without the evidence
         # to ever admit one again. Periodically verify with DeadRows disabled
         # to keep it grounded.
-        step_rc = getattr(self, "_step_dead_rows_rc", None)
-        step_tau = getattr(self, "_step_dead_rows_tau", None)
-        if step_rc is not None and step_rc > 0.0:
-            dead_cutoff = float(step_rc) / (1.0 + float(step_rc))
-            dead_rows_strict_gt = True
-        elif step_tau is not None and step_tau > 0.0:
-            dead_cutoff = float(step_tau)
-            dead_rows_strict_gt = False
-        else:
-            dead_cutoff = 0.0
-            dead_rows_strict_gt = False
-
         has_dspark_verifying = bool(np.any(dspark_verifying))
         dead_rows_starved = False
         if (
-            dead_cutoff > 0.0
+            cutoff > 0.0
             and has_dspark_verifying
             and stale_confidences.shape[1] > 0
         ):
             raw_p0 = stale_confidences[dspark_verifying, 0]
-            if dead_rows_strict_gt:
-                dead_rows_starved = bool(np.all(~(raw_p0 > dead_cutoff)))
-            else:
-                dead_rows_starved = bool(np.all(~(raw_p0 >= dead_cutoff)))
+            dead_rows_starved = bool(np.all(~(raw_p0 >= cutoff)))
 
         if (draft_budget == 0 and max_draft_budget > 0) or dead_rows_starved:
             idle += 1
@@ -1166,18 +877,27 @@ class AdaptiveVerificationManager:
                 if draft_budget == 0:
                     draft_budget = min(num_reqs, max_draft_budget)
                 elif dead_rows_starved and num_reqs > 1:
-                    copy_drafts = int(eligible_drafts[~dspark_verifying].sum())
+                    copy_drafts = int(scheduled_drafts[~dspark_verifying].sum())
                     min_dspark_budget = min(
                         copy_drafts + int(np.count_nonzero(dspark_verifying)),
                         max_draft_budget,
                     )
                     draft_budget = max(draft_budget, min_dspark_budget)
-                self._step_dead_rows_tau = 0.0
-                self._step_dead_rows_rc = None
+                self._step_cutoff = 0.0
                 idle = 0
-        elif max_draft_budget > 0 and (dead_cutoff <= 0.0 or has_dspark_verifying):
+        elif max_draft_budget > 0 and (cutoff <= 0.0 or has_dspark_verifying):
             idle = 0
         self._steps_without_drafts = idle
+        if calibration is not None:
+            # The device verifies the best ``draft_budget`` drafts above the cutoff.
+            calibration.floor[slots] = (
+                np.inf
+                if draft_budget == 0
+                else max(
+                    self._step_cutoff,
+                    float(scores[draft_budget - 1]) if draft_budget < len(scores) else 0.0,
+                )
+            )
         logger.debug(
             "DSpark adaptive verification selected %d/%d draft rows for %d "
             "requests at row cost %.3g",
@@ -1195,13 +915,13 @@ class AdaptiveVerificationManager:
             self._batch_max_query_len = int(
                 np.max(
                     num_non_draft_tokens
-                    + np.minimum(eligible_drafts, draft_budget)
+                    + np.minimum(scheduled_drafts, draft_budget)
                 )
             )
         else:
             self._batch_max_query_len = None
         total_out_tokens = sum(num_non_draft_tokens_per_req.values()) + draft_budget
-        online = getattr(self, "_online_cost", None)
+        online = self._online_cost
         if online is not None:
             pending = getattr(self, "_pending_c1_obs", None)
             if (
@@ -1209,19 +929,11 @@ class AdaptiveVerificationManager:
                 and online._last_pure_decode
                 and online._last_reqs == 1
             ):
-                prev_non_draft, prev_budget, prev_slot, prev_param, prev_is_util = pending
+                prev_non_draft, prev_budget, prev_slot, prev_cutoff = pending
                 c_prev = self._stale_confidences[self._stale_idx].np[
                     prev_slot, :prev_budget
                 ].astype(np.float64, copy=False)
-                surv_prev = np.cumprod(c_prev)
-                if prev_is_util:
-                    k_vec = np.concatenate(([1.0], 1.0 + np.cumsum(surv_prev)))
-                    c_vec = 1.0 + prev_param * (
-                        1.0 + np.arange(len(c_prev) + 1, dtype=np.float64)
-                    )
-                    live_prev = int(np.argmax(k_vec / c_vec))
-                else:
-                    live_prev = int(np.count_nonzero(surv_prev >= prev_param))
+                live_prev = int(np.count_nonzero(np.cumprod(c_prev) >= prev_cutoff))
                 online._last_rows = prev_non_draft + live_prev
 
             pure_decode = (
@@ -1229,38 +941,19 @@ class AdaptiveVerificationManager:
                 and max_non_draft <= self.num_bonus_tokens
                 and int(num_sampling_requests) == num_reqs
             )
-            obs_rows = total_out_tokens
-            step_rc_now = getattr(self, "_step_dead_rows_rc", None)
-            step_tau_now = getattr(self, "_step_dead_rows_tau", None)
-            if (
-                pure_decode
-                and num_reqs == 1
-                and draft_budget > 0
-                and int(eligible_drafts.max(initial=0)) <= num_draft_steps
-                and ((step_rc_now or 0.0) > 0.0 or (step_tau_now or 0.0) > 0.0)
-            ):
-                if (step_rc_now or 0.0) > 0.0:
-                    self._pending_c1_obs = (
-                        non_draft_total,
-                        draft_budget,
-                        int(slots[0]),
-                        float(step_rc_now),
-                        True,
-                    )
-                else:
-                    self._pending_c1_obs = (
-                        non_draft_total,
-                        draft_budget,
-                        int(slots[0]),
-                        float(step_tau_now),
-                        False,
-                    )
+            if one_stream and pure_decode and draft_budget > 0 and self._step_cutoff > 0.0:
+                self._pending_c1_obs = (
+                    non_draft_total,
+                    draft_budget,
+                    int(slots[0]),
+                    self._step_cutoff,
+                )
             else:
                 self._pending_c1_obs = None
             online.observe(
                 now_s=time.perf_counter(),
                 num_reqs=num_reqs,
-                rows=obs_rows,
+                rows=total_out_tokens,
                 pure_decode=pure_decode,
             )
         return total_out_tokens
@@ -1312,50 +1005,32 @@ class AdaptiveVerificationManager:
         *,
         padded_rows: int = 0,
     ) -> DeadRows | None:
-        """Arguments for the fused dead-row marking, or None when disabled.
+        """The step's cutoff for the draft combine, or None when no row can be dead.
 
-        The confidences are the current drafts', broadcast from rank 0, so
-        every rank marks the same rows.
+        Drafts whose survival, the running product of this step's confidences, is
+        below the cutoff are marked as padding, so routed MoE skips their rows, and
+        the request commits at most one token past its last live row. The batch shape
+        is unchanged. The confidences are the current drafts', broadcast from rank 0,
+        so every rank marks the same rows.
         """
-        step_rc = getattr(self, "_step_dead_rows_rc", None)
-        self._step_dead_rows_rc = None
-        step_tau = getattr(self, "_step_dead_rows_tau", None)
-        self._step_dead_rows_tau = None
+        cutoff, self._step_cutoff = self._step_cutoff, None
         self._verified_clamped = False
         if not getattr(self, "_has_admitted_drafts", True):
             return None
-        cap_arg = (
-            self._batch_draft_capacity[:num_reqs] if padded_rows > 0 else None
-        )
-        if (
-            step_rc is not None
-            and step_rc > 0.0
-            and float(getattr(self, "dead_rows_tau", 0.0)) > 0.0
-        ):
-            self._verified_clamped = cap_arg is not None
-            return DeadRows(
-                self._confidence_probs,
-                is_padding,
-                self._dead_row_cut[:num_reqs],
-                float(step_rc),
-                int(padded_rows),
-                cap_arg,
-            )
-        tau = (
-            self.effective_dead_rows_tau(num_reqs=num_reqs)
-            if step_tau is None
-            else float(step_tau)
-        )
-        if tau <= 0:
+        if cutoff is None:
+            # Outside a step: the warm-up launches the kernel, at any cutoff.
+            cutoff = BATCH_CUTOFF_CAP
+        if cutoff <= 0.0:
             return None
-        self._verified_clamped = cap_arg is not None
+        capacities = self._batch_draft_capacity[:num_reqs] if padded_rows > 0 else None
+        self._verified_clamped = capacities is not None
         return DeadRows(
             self._confidence_probs,
             is_padding,
             self._dead_row_cut[:num_reqs],
-            float(np.log(tau)),
+            float(np.log(cutoff)),
             int(padded_rows),
-            cap_arg,
+            capacities,
         )
 
     def get_verified_draft_counts(
@@ -1395,11 +1070,14 @@ class AdaptiveVerificationManager:
         # capacities enters holding each request's valid draft count (the kernel
         # uses it to bound eligible slots) and leaves holding the admitted count.
         num_draft_steps = getattr(self, "num_draft_steps", self.num_speculative_steps)
-        step_steps = (
-            num_draft_steps
-            if int(scheduled_drafts.max(initial=0)) <= num_draft_steps
-            else self.num_speculative_steps
-        )
+        trained_steps = short_block(num_draft_steps)
+        max_scheduled_drafts = int(scheduled_drafts.max(initial=0))
+        if max_scheduled_drafts <= trained_steps:
+            step_steps = trained_steps
+        elif max_scheduled_drafts <= num_draft_steps:
+            step_steps = num_draft_steps
+        else:
+            step_steps = self.num_speculative_steps
         self.step_steps = step_steps
         self._has_admitted_drafts = draft_budget > 0
         self._verified_clamped = False
@@ -1585,11 +1263,16 @@ def maybe_create_adaptive_verification_manager(
 
     parallel_cfg = getattr(vllm_config, "parallel_config", None)
     tp_size = int(getattr(parallel_cfg, "tensor_parallel_size", 1) or 1)
-    pp_size = int(getattr(parallel_cfg, "pipeline_parallel_size", 1) or 1)
     expert_slots = get_expert_offload_config(vllm_config).slots
-    online_row_cost = expert_slots > 0 and tp_size == 1 and pp_size == 1
-    utility_dead_rows = expert_slots != 0
-    tau = configure_from_vllm_config(vllm_config)
+    online_row_cost = expert_slots > 0 and tp_size == 1
+    additional_config = get_additional_config(vllm_config)
+    for unused in ("dead_rows_tau", "c1_dinkelbach"):
+        if additional_config.get(unused) is not None:
+            logger.info(
+                "%s is no longer used: each step cuts its drafts where a row stops "
+                "paying for itself",
+                unused,
+            )
     from spark_ds41.lite import get_lite_config
 
     tcfg = get_lite_config(vllm_config)
@@ -1622,7 +1305,6 @@ def maybe_create_adaptive_verification_manager(
         ),
         c1_concave=c1_concave,
         online_row_cost=online_row_cost,
-        utility_dead_rows=utility_dead_rows,
         max_cudagraph_tokens=int(
             getattr(
                 getattr(vllm_config, "compilation_config", None),
@@ -1632,7 +1314,5 @@ def maybe_create_adaptive_verification_manager(
             or 0
         ),
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
-        pp_size=pp_size,
-        dead_rows_tau=tau,
         lite_dead_rows_tau=lite_tau,
     )

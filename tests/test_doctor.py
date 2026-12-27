@@ -21,6 +21,15 @@ FIXTURE = "tests/fixtures/cluster.json"
 import spark_ds41f as spark
 
 
+def setUpModule() -> None:
+    # Not ``tests.cluster_lock_fakes``: the runtime package has a ``tests`` of its own.
+    if str(ROOT / "tests") not in sys.path:
+        sys.path.append(str(ROOT / "tests"))
+    from cluster_lock_fakes import use_free_lock
+
+    use_free_lock()
+
+
 class DesktopTest(unittest.TestCase):
     def test_headless_node_passes(self) -> None:
         self.assertEqual(spark.desktop_problems("dgx1", "multi-user.target\ninactive\n"), [])
@@ -1160,7 +1169,7 @@ class ClusterReplaceTest(unittest.TestCase):
         calls = []
         guards = set()
 
-        def run_ssh(_nodes, node, *command):
+        def run_ssh(_nodes, node, *command, timeout=None):
             calls.append((node["name"], command[:2]))
             code = 0
             if command[:2] == ("docker", "rename") and node["name"] == fail_rename_on:
@@ -1230,8 +1239,9 @@ class ClusterReplaceTest(unittest.TestCase):
     def test_a_failed_rename_rolls_back_the_stopped_nodes(self) -> None:
         code, calls, restore = self.run_start(fail_rename_on="dgx2")
         self.assertEqual(code, 1)
+        # dgx2 too: its old container is stopped under its own name.
         backups = restore.call_args.args[2]
-        self.assertEqual(sorted(backups), ["dgx1", "dgx3"])
+        self.assertEqual(sorted(backups), ["dgx1", "dgx2", "dgx3"])
         self.assertNotIn(("dgx1", ("docker", "run")), calls)
 
     def test_followers_launch_before_head_and_roll_back_on_partial_failure(self) -> None:
@@ -1243,8 +1253,9 @@ class ClusterReplaceTest(unittest.TestCase):
 
         code, calls, restore = self.run_start(fail_launch_on="dgx2")
         self.assertEqual(code, 1)
-        started_nodes = [node["name"] for node in restore.call_args.args[3]]
-        self.assertEqual(started_nodes, ["dgx3"])
+        # dgx2 too: a launch that reported a failure may still have made its container.
+        attempted = sorted(node["name"] for node in restore.call_args.args[3])
+        self.assertEqual(attempted, ["dgx2", "dgx3"])
         self.assertNotIn(("dgx1", ("docker", "run")), calls)
 
 
@@ -1261,7 +1272,7 @@ class MemoryRecoveryTest(unittest.TestCase):
 
         clock = [0.0]
 
-        def run_ssh(_nodes, node, *command):
+        def run_ssh(_nodes, node, *command, timeout=None):
             kib = int(readings[node["name"]].pop(0) * 1048576)
             return subprocess.CompletedProcess(command, 0, stdout=f"{kib}\n", stderr="")
 
@@ -1523,6 +1534,52 @@ class GLPReaderTest(unittest.TestCase):
             spark.gguf_metadata(b"GGML")
 
 
+class ServingProblemsTest(unittest.TestCase):
+    """`doctor --live` beyond the containers: one launch, guarded, answering."""
+
+    NODES = {"nodes": [{"name": f"dgx{i + 1}", "rank": i, "head": i == 0} for i in range(3)]}
+    CLUSTER = {"container": {"name": "engine"}, "deployment": {"ready_url": "http://127.0.0.1:8000/v1/models"}}
+
+    def problems(self, launches=("a" * 32,) * 3, failing=()) -> list[str]:
+        self.calls = []
+
+        def run_ssh(_nodes, node, *command, timeout=None):
+            self.calls.append((node["name"], command[0], command[-1]))
+            for name, last, code in failing:
+                if (name, last) == (node["name"], command[-1]):
+                    return subprocess.CompletedProcess(command, code, "", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(spark, "run_ssh", run_ssh):
+            return spark.serving_problems(self.CLUSTER, self.NODES,
+                                          {f"dgx{i + 1}": launch for i, launch in enumerate(launches)})
+
+    def test_a_serving_group_has_none(self) -> None:
+        self.assertEqual(self.problems(), [])
+        self.assertEqual([url for name, tool, url in self.calls if tool == "curl"],
+                         ["http://127.0.0.1:8000/v1/models", "http://127.0.0.1:8000/health"])
+        self.assertEqual({name for name, tool, _ in self.calls if tool == "curl"}, {"dgx1"})
+
+    def test_ranks_of_two_launches(self) -> None:
+        (problem,) = self.problems(launches=("a" * 32, "b" * 32, "a" * 32))
+        self.assertIn("different launches: dgx1 aaaaaaaaaaaa, dgx2 bbbbbbbbbbbb", problem)
+
+    def test_a_missing_guard_and_an_unreadable_one(self) -> None:
+        unit = "engine-memguard.service"
+        (problem,) = self.problems(failing=[("dgx2", unit, 3)])
+        self.assertIn(f"dgx2: {unit} is not active", problem)
+        (problem,) = self.problems(failing=[("dgx3", unit, 255)])
+        self.assertIn("dgx3: cannot tell whether its memguard is active", problem)
+
+    def test_an_engine_that_died_behind_its_api(self) -> None:
+        (problem,) = self.problems(failing=[("dgx1", "http://127.0.0.1:8000/health", 22)])
+        self.assertIn("http://127.0.0.1:8000/health does not answer (curl exit 22)", problem)
+
+    def test_a_group_that_is_not_all_running_is_not_asked_for_an_answer(self) -> None:
+        self.assertEqual(self.problems(launches=("a" * 32,) * 2), [])
+        self.assertFalse([call for call in self.calls if call[1] == "curl"])
+
+
 class NewUserOnboardingTest(unittest.TestCase):
     def test_missing_node_map_prints_setup_guidance_for_each_shape(self) -> None:
         general = spark.missing_nodes_message()
@@ -1622,6 +1679,14 @@ class NewUserOnboardingTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(any("serving profile recommends" in w and "65536-byte pages" in w for w in warnings))
 
+    def test_an_unqualified_kernel_recommends_no_reinstall(self) -> None:
+        # The kernel installer would install the kernel this node already runs.
+        policy = spark.read_json("config/kernel-trial.json")
+        profile = {"release": policy["candidate"], "page_size": 65536}
+        data = {"kernel": "7.0.0-1027-nvidia-64k", "page_size": 65536, "driver": "580.196.07"}
+        warning, = spark.kernel_readiness.profile_problems("dgx1", data, profile, policy)
+        self.assertEqual(spark.summarize_live_warnings([warning]), [warning])
+
     def test_summarize_live_warnings_groups_into_user_recommendations(self) -> None:
         raw = [
             "sp1: 64 KiB package versions differ: linux-image-7.0.0-1019-nvidia-64k",
@@ -1690,6 +1755,37 @@ class NewUserOnboardingTest(unittest.TestCase):
             [],
         )
 
+    def test_network_filesystem_warnings_name_each_remote_mount_source(self) -> None:
+        hub = "/home/u/.cache/huggingface/hub"
+        local = facts(mount_filesystems=f"{hub}|ext4|/dev/nvme0n1p2\t/home/u/spark/cache|ext4|/dev/nvme0n1p2")
+        self.assertEqual(spark.network_filesystem_warnings("sp1", local), [])
+        self.assertEqual(spark.network_filesystem_warnings("sp1", facts()), [])
+        warnings = spark.network_filesystem_warnings("sp1", facts(mount_filesystems="\t".join((
+            f"{hub}|nfs4|nas:/export/models",
+            "/home/u/spark/cache|ext4|/dev/nvme0n1p2",
+            "/mnt/ceph/blobs|ceph|10.0.0.1,10.0.0.2:/",
+            "/mnt/remote|fuse.sshfs|u@host:/data",
+            "/mnt/ntfs|fuseblk|/dev/sda1",
+            "/missing|",
+        ))))
+        self.assertEqual(len(warnings), 3)
+        self.assertTrue(all(isinstance(warning, spark.Warn) for warning in warnings))
+        self.assertIn(f"sp1: {hub} is on a network filesystem (nfs4 from nas:/export/models)", warnings[0])
+        self.assertIn("/mnt/ceph/blobs is on a network filesystem (ceph from 10.0.0.1,10.0.0.2:/)", warnings[1])
+        self.assertIn("/mnt/remote is on a network filesystem (fuse.sshfs from u@host:/data)", warnings[2])
+        # No recommendation rule claims it: the fix is site-specific, so the text is shown.
+        self.assertEqual(spark.summarize_live_warnings(warnings), warnings)
+
+    def test_mount_filesystems_query_covers_every_mount_source_once(self) -> None:
+        cluster = spark.read_cluster(FIXTURE, "tp4-ring")
+        query = spark.mount_filesystems_query(cluster)
+        sources = {spark.host_path(cluster, source) for source, _, _ in cluster["container"]["mounts"]}
+        self.assertTrue(sources)
+        for source in sources:
+            self.assertEqual(query.count(f" {source}"), 1)
+        self.assertIn("findmnt", query)
+        self.assertEqual(subprocess.run(["bash", "-n", "-c", query]).returncode, 0)
+
 
 class IdentifierAlignmentTest(unittest.TestCase):
     def test_arm_notes_and_lock_identifiers_are_checked_and_synced(self) -> None:
@@ -1746,10 +1842,6 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
             "tp6-switched": "config/examples/nodes-switched6.json",
             "tp7-switched": "config/examples/nodes-switched7.json",
             "tp8-switched": "config/examples/nodes-switched8.json",
-            "pp2-tp2-ring": "config/examples/nodes-pp2-tp2.json",
-            "pp2-tp2-switched": "config/examples/nodes-switched.json",
-            "pp2-tp3-switched": "config/examples/nodes-switched6.json",
-            "pp2-tp4-switched": "config/examples/nodes-switched8.json",
         }
         return spark.read_json(example_by_shape[shape])
 
@@ -1758,7 +1850,6 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
         for shape in (
             "tp4-ring", "tp4-switched", "tp3-triangle", "tp3-switched",
             "tp3-triangle-4k", "tp5-switched", "tp6-switched", "tp7-switched", "tp8-switched",
-            "pp2-tp2-ring", "pp2-tp2-switched", "pp2-tp3-switched", "pp2-tp4-switched",
         ):
             with self.subTest(config="production", shape=shape):
                 cluster = spark.read_cluster("config/cluster.json", shape)
@@ -1810,6 +1901,27 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
             with unittest.mock.patch.object(spark, "_overlay_has_sane_l2_defaults", return_value=True):
                 self.assertEqual(spark.qualified_recipe_problems(unset_tp4, nodes, prod_lock), [])
 
+    def test_a_sites_own_build_is_held_to_its_release(self) -> None:
+        """An image of the site's own has no profile to match, so the values come from the
+        release its configuration is based on, never from another release's."""
+        for release, shape, limit in (
+            ("spark-ds41f-1209", "tp4-ring", "2097152"),
+            ("spark-ds41f-1209", "tp3-triangle", "4194304"),
+            ("spark-ds41f-1221", "tp4-ring", "16777216"),
+            ("spark-ds41f-1221", "tp3-triangle", "16777216"),
+            ("spark-ds41f-1221", "tp3-triangle-4k", "4194304"),
+        ):
+            with self.subTest(release=release, shape=shape), \
+                    unittest.mock.patch.object(spark, "_qualified_reference", return_value=None):
+                lock = spark.read_json(f"releases/{release}/upstreams.lock.json")
+                own = spark.read_cluster(f"releases/{release}/cluster.json", shape)
+                own["container"]["image"] = "own-build:1"
+                self.assertEqual(spark.qualified_recipe_problems(own, self._nodes(shape), lock), [])
+                own["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = "1048576"
+                warnings = spark.qualified_recipe_problems(own, self._nodes(shape), lock)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(f"expected qualified {limit!r} for {shape}", warnings[0])
+
     def test_missing_or_wrong_wo_bands_and_roce_cutoff_warn(self) -> None:
         import copy
 
@@ -1852,6 +1964,14 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
         warnings = spark.qualified_recipe_problems(wrong_tp4_v070, self._nodes("tp4-ring"), v070_lock)
         self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '16777216'" in w for w in warnings))
 
+        # Overlay profile extending the promoted baseline with an experiment upstreams_config
+        # and a non-shape stem (e.g. candidate.json) resolves the promoted shape reference.
+        cand_lock = spark.read_json("experiments/2026-12-21-1221-stabilization/upstreams.lock.json")
+        cand_tp4 = spark.read_cluster("experiments/2026-12-21-1221-stabilization/candidate.json")
+        self.assertEqual(spark.qualified_recipe_problems(cand_tp4, self._nodes("tp4-ring"), cand_lock), [])
+        cand_dev_tp4 = spark.read_cluster("experiments/2026-12-21-1221-stabilization/candidate-dev.json")
+        self.assertEqual(spark.qualified_recipe_problems(cand_dev_tp4, self._nodes("tp4-ring"), cand_lock), [])
+
     def test_profiler_arm_is_not_serve_args_drift(self) -> None:
         import copy
 
@@ -1882,7 +2002,7 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
 
         # Site CED override updates --additional-config without causing qualified config drift.
         sited_tp4 = spark.cluster_recipe.with_site_settings(
-            tp4, {"ced": {"replay_window": 256, "prefix_extend": True}}
+            tp4, {"ced": {"replay_window": 256}}
         )
         self.assertEqual(spark.qualified_recipe_problems(sited_tp4, self._nodes("tp4-ring"), c82_lock), [])
 
@@ -1897,12 +2017,10 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
 
         bad_host = copy.deepcopy(tp4)
         bad_host["host"]["display_carveout_weights"] = "0"
-        bad_host["host"]["roce_aux_efficiency_cores"] = "1"
         bad_host["distributed"]["master_addr"] = self._nodes("tp4-ring")["nodes"][0]["management_ip"]
         with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
             problems = spark.local_doctor(bad_host, self._nodes("tp4-ring"), c82_lock)
         self.assertIn("host.display_carveout_weights must be a boolean", problems)
-        self.assertIn("host.roce_aux_efficiency_cores must be a boolean", problems)
 
         # Ring profiles that omit VLLM_ENABLE_PCIE_ALLREDUCE (vLLM default 0) pass local_doctor,
         # while an explicit non-zero override is still rejected.
@@ -2060,7 +2178,183 @@ class ArtifactDownloadTest(unittest.TestCase):
         self.assertEqual(len(warnings), 3)
         for warning in warnings:
             self.assertIn("GLP steering is optional", warning)
+            self.assertIn("Responsible Use Agreement", warning)
+            self.assertIn("hf auth login", warning)
         self.assertEqual(spark.report_doctor(errors, warnings, live=False), 0)
+
+    def test_run_node_hf_download_explains_gated_repo_traceback(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        cluster = {"container": {"image": "spark-ds41f:1221"}, "host": {"home": "/home/swank"}}
+        nodes = {"ssh_user": "swank", "nodes": [{"name": "dgx2", "rank": 1}]}
+        gated_stderr = (
+            "Traceback (most recent call last):\n"
+            "  File \"/usr/lib/hf.py\", line 10, in <module>\n"
+            "huggingface_hub.errors.GatedRepoError: 401 Client Error.\n"
+            "Cannot access gated repo for url https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40/resolve/55159143/glp.gguf.\n"
+            "Access to model msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 is restricted. Please log in.\n"
+            "  raise GatedRepoError(message, response)\n"
+        )
+        with (
+            mock.patch.object(spark, "_node_free_gib", return_value=500.0),
+            mock.patch.object(
+                spark,
+                "remote_shell",
+                return_value=subprocess.CompletedProcess(["ssh"], 1, "", gated_stderr),
+            ),
+        ):
+            err = spark._run_node_hf_download(
+                cluster,
+                nodes,
+                nodes["nodes"][0],
+                [
+                    "hf",
+                    "download",
+                    "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40",
+                    "glp.dsv41-flash-1214-GLP-40-L1-39.gguf",
+                    "--revision",
+                    "551591433fca0920816fa1b7508518a468fa4f03",
+                ],
+                min_free_gib=1.0,
+                label="GLP vector (glp.dsv41-flash-1214-GLP-40-L1-39.gguf)",
+            )
+        assert err is not None
+        self.assertIn("GatedRepoError", err)
+        self.assertIn("Responsible Use Agreement", err)
+        self.assertIn("https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", err)
+        self.assertIn("hf auth login", err)
+
+    def test_download_pinned_artifacts_copies_verified_glp_from_head_to_unauthenticated_peer(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        base_glp = spark.cluster_recipe.without_lora(base_glp)
+        two_nodes = {
+            "ssh_user": "swank",
+            "nodes": [
+                {"name": "dgx1", "rank": 0, "head": True},
+                {"name": "dgx2", "rank": 1},
+            ],
+        }
+        has_glp = {"dgx1"}
+
+        def fake_glp_probs(_c, _n, node):
+            if node["name"] in has_glp:
+                return []
+            return [f"{node['name']}: GLP steering file is missing or unreadable: /glp"]
+
+        def fake_dl(_c, _n, node, _hf_args, *, min_free_gib, label):
+            return f"{node['name']}: failed to download {label}: 401 Client Error: GatedRepo"
+
+        def fake_copy(_c, _n, src, dst, _repo):
+            if src["name"] == "dgx1":
+                has_glp.add(dst["name"])
+                return True
+            return False
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", side_effect=fake_glp_probs),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+            mock.patch.object(spark, "_copy_hf_repo_from_peer", side_effect=fake_copy),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, two_nodes)
+        self.assertEqual(findings, [])
+        self.assertEqual(has_glp, {"dgx1", "dgx2"})
+
+    def test_hf_gate_checks_distinguish_unaccepted_agreement_no_token_and_authorized(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        cluster = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        nodes = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True, "management_ip": "10.0.1.71"}]}
+
+        # 1. Logged in (has_token=True), Responsible Use Agreement NOT clicked (HTTP 403 GatedRepo):
+        #    download_pinned_artifacts skips spawning hf download and warns to tick the agreement.
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_lora_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                return_value=["dgx1: GLP steering file is missing or unreadable: /glp"],
+            ),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(
+                spark,
+                "probe_hf_repo_gate",
+                return_value={
+                    "status": "agreement_not_accepted",
+                    "http_status": 403,
+                    "has_token": True,
+                    "error_code": "GatedRepo",
+                },
+            ),
+            mock.patch.object(
+                spark,
+                "_run_node_hf_download",
+                side_effect=AssertionError("hf download must not run when gate agreement is unaccepted"),
+            ),
+        ):
+            findings = spark.download_pinned_artifacts(cluster, nodes)
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("logged in, but the gated agreement", warnings[0])
+        self.assertIn("Responsible Use Agreement", warnings[0])
+        self.assertIn("https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", warnings[0])
+
+        # 2. Explicit check_pinned_hf_gates (--check-gates) reports model+LoRA OK and warns on unclicked GLP gate.
+        def fake_gate(_c, _n, _node, repo):
+            if "msuiche" in repo:
+                return {"status": "agreement_not_accepted", "http_status": 403, "has_token": True}
+            return {"status": "authorized", "http_status": 200, "has_token": True}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+            ),
+            mock.patch.object(spark, "probe_hf_repo_gate", side_effect=fake_gate),
+            contextlib.redirect_stdout(buf),
+        ):
+            gate_findings = spark.check_pinned_hf_gates(cluster, nodes)
+        gate_errors, gate_warnings = spark.split_findings(gate_findings)
+        self.assertEqual(gate_errors, [])
+        self.assertEqual(len(gate_warnings), 1)
+        self.assertIn("logged in, but the gated agreement", gate_warnings[0])
+        self.assertIn("Hugging Face gate OK for model", buf.getvalue())
+        self.assertIn("Hugging Face gate OK for LoRA adapter", buf.getvalue())
+
+        # 3. Missing token (no_token) vs rejected token (invalid_token) messages.
+        no_tok = spark.format_hf_gate_problem(
+            "dgx1", "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", "GLP vector",
+            {"status": "no_token", "http_status": 401, "has_token": False},
+        )
+        assert no_tok is not None
+        self.assertIn("no Hugging Face token is configured on dgx1", no_tok)
+        bad_tok = spark.format_hf_gate_problem(
+            "dgx1", "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", "GLP vector",
+            {"status": "invalid_token", "http_status": 401, "has_token": True},
+        )
+        assert bad_tok is not None
+        self.assertIn("was rejected (HTTP 401)", bad_tok)
 
     def test_download_pinned_artifacts_errors_on_glp_sha256_mismatch(self) -> None:
         from unittest import mock
