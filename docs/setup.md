@@ -778,10 +778,10 @@ batches:
 1. **`deepseek-v4.1-flash`** — stock `1214` weights and exact `KL = 0` target sampling.
 2. **`deepseek-v4.1-flash-weightless`** *(optional `glp` block)* — per-request GLP steering
    using `msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40`
-   (`glp.dsv41-flash-1214-GLP-40-L1-39.gguf`, revision
-   `551591433fca0920816fa1b7508518a468fa4f03`, `alpha: 0.75`, generation defaults
+   (`glp.dsv41-flash-1214-GLP-40-L1-30.gguf`, revision
+   `0b86f83a62ec688d6e3ea84100ec34cc415bd314`, `alpha: 1.25`, generation defaults
    `temperature: 0.3, top_p: 0.95`, sha256
-   `b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113`). That Hugging Face
+   `8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633`). That Hugging Face
    repository is gated with a click-through **Responsible Use Agreement** checkbox: accept it
    once at https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 and
    ensure `hf auth login` is authenticated before downloading (or download once on an
@@ -789,8 +789,8 @@ batches:
 
    ```sh
    hf download msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 \
-     glp.dsv41-flash-1214-GLP-40-L1-39.gguf \
-     --revision 551591433fca0920816fa1b7508518a468fa4f03
+     glp.dsv41-flash-1214-GLP-40-L1-30.gguf \
+     --revision 0b86f83a62ec688d6e3ea84100ec34cc415bd314
    ```
 
 3. **`deepseek-v4.1-flash-lite`** *(built-in `lite` block; no extra download)* — low-latency
