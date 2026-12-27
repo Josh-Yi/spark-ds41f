@@ -1,0 +1,18 @@
+{
+  "deepseek-v4.1-flash|thinking=False": {
+    "cjk_chars": 0,
+    "chars": 691
+  },
+  "deepseek-v4.1-flash|thinking=True": {
+    "cjk_chars": 0,
+    "chars": 981
+  },
+  "deepseek-v4.1-flash-weightless|thinking=False": {
+    "cjk_chars": 0,
+    "chars": 703
+  },
+  "deepseek-v4.1-flash-weightless|thinking=True": {
+    "cjk_chars": 0,
+    "chars": 801
+  }
+}
